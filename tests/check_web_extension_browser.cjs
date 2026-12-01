@@ -767,14 +767,20 @@ async function trial() {
     const successor = await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + successorStamp &&
       s.tasks["11"].pending && !s.tasks["11"].queueError,
       "successor reply B recovered without transferring A read");
-    assert.notEqual(successor.tasks["11"].readRevision,
-      "11/515/" + successorStamp + "/message.m" + successorStamp);
+    // The message may be observed before the list watermark catches up.
+    // Freeze the actual independently verified version, not the fixture's
+    // eventual list timestamp; still require exact B and never A.
+    const successorRevision = ["11", "515", successor.tasks["11"].replyUpdate || successor.tasks["11"].update,
+      successor.tasks["11"].replyKey].join("/");
+    assert.ok(successorRevision.endsWith("/message.m" + successorStamp));
+    assert.equal(successor.tasks["11"].replyVerifiedRevision, successorRevision);
+    assert.notEqual(successor.tasks["11"].readRevision, successorRevision);
     assert.equal(successor.tasks["11"].notified, "message.m" + successorStamp,
       "successor reply must be recorded as its own notification");
     await other.mouse.move(420, 420);
     await other.mouse.wheel(0, 900);
     await waitState(s => s?.tasks["11"]?.pending === false &&
-      s.tasks["11"].readRevision === "11/515/" + successorStamp + "/message.m" + successorStamp,
+      s.tasks["11"].readRevision === successorRevision,
       "a fresh page interaction after B may acknowledge B");
     await created.bringToFront();
 
