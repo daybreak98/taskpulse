@@ -692,7 +692,7 @@
     const body = element("span", "toast-body", title);
     button.append(element("span", "toast-title", toastTitle), body);
     button.addEventListener("click", async () => {
-      const result = await command("tp.open", task, { intent: "notice" });
+      const result = await command("tp.open", task, { intent: task.eventKey ? "row" : "notice" });
       // Important replies are removed by durable acknowledgment, not by
       // a click response alone. A failed or deferred jump remains retryable.
       if (!important && (task.eventKey ? result?.ok : rules.mayDismissNotice(result))) {

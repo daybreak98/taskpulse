@@ -2832,3 +2832,22 @@ test("desktop parity: menu actions require current task version and authorized s
   assert.equal((await app.send({kind:"tp.close.preview",token:"fake"},outside)).ok,false);
   assert.equal(currentTask(app).important, undefined);
 });
+
+
+test("desktop parity: visiting a running stuck alert permits a later foreground reply to auto-read", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { busy: true }));
+  await app.deliver(report(now + 15 * 60_000, row(), { busy: true }));
+  await app.deliver(report(now + 30 * 60_000, row(), { busy: true }));
+  const ticket = localNotices(app)[0];
+  assert.ok(ticket?.startsWith("tp-local:stuck/"));
+  app.tabs.push({ id: 9, windowId: 1, active: false, status: "complete", url: web.conversationUrl(id, agent) });
+  app.chrome.notifications.onClicked.listeners[0](ticket);
+  await until(() => !app.notices.has(ticket), "stuck event click landed");
+  assert.equal(app.tabs.find(t => t.active).id, 9);
+  assert.equal(Object.keys(app.session.data["tp-web-jump-tabs-v1"] || {}).length, 0);
+  const at = now + 30 * 60_000 + 5_000;
+  await app.deliver(replyReport(at, at - 1_000, "finished-after-visit"));
+  assert.equal(currentTask(app).pending, false);
+  assert.equal(app.notices.size, 0);
+});

@@ -1036,7 +1036,9 @@ chrome.notifications.onClicked.addListener(id => {
     void (async () => {
       const state = await getState(), event = state.taskAlerts?.[id.slice(LOCAL_NOTICE.length)];
       if (!event || !rules.localAlertAccessible(state, event)) return;
-      const result = await openTask(event.id, event.revision, false, "notice");
+      // Clock/stuck events are deliberate row visits, not read tickets
+      // for a future reply. An obsolete version is still fenced by openTask.
+      const result = await openTask(event.id, event.revision, false, "row");
       if (result?.ok) await chrome.notifications.clear(id);
     })().catch(info);
     return;
