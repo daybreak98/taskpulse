@@ -885,7 +885,7 @@ async function closeCandidates(state, mode, now, tabs, leader) {
   if (!Object.hasOwn(rules.closeModes, mode)) return [];
   return tabs.filter(tab => {
     const task = state.tasks[web.conversationId(tab.url)];
-    return isReady(tab) && tab.active === false && tab.id !== leader?.tabId &&
+    return isReady(tab) && tab.active === false && !tab.pinned && !tab.audible && tab.id !== leader?.tabId &&
       !opening.has(task?.id) && !jumpTabs.has(tab.id) &&
       task && matchesConversation(tab, task.id, task.agentId) &&
       rules.closeEligible(state, task, now, mode);
@@ -917,7 +917,7 @@ async function executeClose(msg, sender) {
     const task = state.tasks[saved.cid];
     const leader = await getLeader();
     const tab = await chrome.tabs.get(saved.tabId).catch(() => null);
-    if (!task || !tab || !isReady(tab) || tab.active !== false || tab.id === leader?.tabId ||
+    if (!task || !tab || !isReady(tab) || tab.active !== false || tab.pinned || tab.audible || tab.id === leader?.tabId ||
         tab.url !== saved.url || !matchesConversation(tab, task.id, task.agentId) ||
         opening.has(task.id) || jumpTabs.has(tab.id) ||
         rules.displayVersion(task) !== saved.version || !rules.closeEligible(state, task, Date.now(), msg.mode)) continue;

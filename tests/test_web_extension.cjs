@@ -2805,16 +2805,18 @@ test("desktop parity: batch cleanup previews exact inactive verified tabs, prote
     id: Number(cid) + 100, windowId: 2, active: cid === "48", status: "complete", url: web.conversationUrl(cid, agent)
   }));
   app.tabs.push(...tabs);
+  app.tabs.push({ id: 301, active: false, pinned: true, status: "complete", url: web.conversationUrl(id, agent) });
+  app.tabs.push({ id: 302, active: false, audible: true, status: "complete", url: web.conversationUrl(id, agent) });
   app.tabs.push({ id: 300, active: false, status: "complete", url: "https://example.com/?conversationId=42" });
   const removed = [];
   app.chrome.tabs.remove = async tabId => { removed.push(tabId); app.tabs.splice(app.tabs.findIndex(t => t.id === tabId), 1); };
   const preview = await app.send({ kind: "tp.close.preview" });
-  assert.deepEqual(preview.counts, { idle: 3, "1h": 3, "6h": 0, "24h": 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(preview.counts)), { idle: 3, "1h": 3, "6h": 0, "24h": 0 });
   assert.equal((await app.send({kind: "tp.close.execute", mode:"idle", ticket:"wrong"})).ok, false);
   tabs.find(t => t.id === 149).url = web.conversationUrl("55", agent);
   state.tasks["50"].update++;
   const closed = await app.send({kind: "tp.close.execute", mode:"idle", ticket:preview.ticket});
-  assert.deepEqual(closed, {ok:true,count:1});
+  assert.deepEqual(JSON.parse(JSON.stringify(closed)), {ok:true,count:1});
   assert.deepEqual(removed, [142]);
   assert.ok(app.tabs.some(t => t.id === 7), "collector must survive");
   assert.equal((await app.send({kind:"tp.close.execute",mode:"idle",ticket:preview.ticket})).ok,false);

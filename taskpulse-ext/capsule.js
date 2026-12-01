@@ -650,7 +650,8 @@
   root.addEventListener("keydown", event => {
     if (event.key === "Escape" && expanded) {
       event.stopPropagation();
-      closePanel(true);
+      if (menu) { menu = null; render(); }
+      else closePanel(true);
     }
   });
 
