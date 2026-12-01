@@ -82,7 +82,8 @@
   let groupViews = [];
   let filter = "";
   let lastRows = "";
-  let actionError = "";
+  let actionError = "", menu = null, menuSerial = 0;
+  let stickyActive = null, toastLayoutPending = false;
   let expanded = side;
   let pinned = false;
   let hovered = false;
@@ -191,6 +192,10 @@
     if (checkedTask(task)) return "已读";
     if (task.uncertain) return "待确认";
     if (task.status === "stuck" && task.failed) return "限流";
+    if (task.deadlineAt) {
+      const remaining = task.deadlineAt - now;
+      return remaining <= 0 ? "超时" : "剩 " + Math.ceil(remaining / 60_000) + "m";
+    }
     if (task.status === "running" || task.status === "stuck") {
       const since = task.runAt || task.phaseAt;
       const seconds = since ? Math.max(0, Math.floor((now - since) / 1_000)) : 0;
@@ -202,7 +207,7 @@
   function setExpanded(value) {
     if (toastOnly) return;
     expanded = side || value;
-    if (!value) actionError = "";
+    if (!value) { actionError = ""; menu = null; }
     clearTimeout(hoverTimer);
     render();
   }
@@ -231,10 +236,81 @@
     return false;
   }
 
+  function openTaskMenu(task) {
+    const next = { id: task.id, version: rules.displayVersion(task), serial: ++menuSerial, preview: null, confirm: "" };
+    menu = next;
+    render();
+    void request("tp.close.preview").then(result => {
+      if (menu !== next) return;
+      next.preview = result?.ok ? result : { counts: {} };
+      render();
+    }).catch(() => { if (menu === next) { next.preview = { counts: {} }; render(); } });
+  }
+
+  function taskMenu(task) {
+    const popup = element("div", "task-menu");
+    popup.setAttribute("role", "menu");
+    popup.setAttribute("aria-label", "会话操作");
+    const entry = (label, action, options = {}) => {
+      const button = element("button", "menu-item" + (options.selected ? " selected" : ""), label);
+      button.type = "button";
+      button.setAttribute("role", options.toggle ? "menuitemcheckbox" : "menuitem");
+      if (options.toggle) button.setAttribute("aria-checked", String(!!options.selected));
+      if (options.key) button.dataset.action = options.key;
+      button.disabled = !!options.disabled;
+      button.addEventListener("click", event => { event.stopPropagation(); if (event.isTrusted) void action(); });
+      popup.append(button);
+    };
+    const separator = () => popup.append(element("div", "menu-divider"));
+    const configure = async (kind, fields) => {
+      const version = menu?.version;
+      menu = null;
+      render();
+      await command(kind, task, { version, ...fields });
+    };
+    entry((task.important ? "✓ " : "") + "完成后提醒我",
+      () => configure("tp.important", { enabled: !task.important }),
+      { toggle: true, selected: task.important, key: "important" });
+    separator();
+    for (const [label, minutes] of [["10 分钟后要完成", 10], ["30 分钟后", 30], ["1 小时后", 60]])
+      entry(label, () => configure("tp.deadline", { minutes }), { key: "deadline-" + minutes });
+    entry("清除截止时间", () => configure("tp.deadline", { minutes: 0 }),
+      { disabled: !task.deadlineAt, key: "deadline-clear" });
+    separator();
+    const closeLabels = { idle: "关闭未工作的标签页", "1h": "关闭 1 小时无活动的", "6h": "关闭 6 小时无活动的", "24h": "关闭 24 小时无活动的" };
+    for (const [mode, label] of Object.entries(closeLabels)) {
+      const count = menu.preview?.counts?.[mode] || 0;
+      const confirmed = menu.confirm === mode;
+      entry(confirmed ? "确认关闭 " + count + " 个标签页" :
+        label + (menu.preview ? "（" + count + "）" : "…"), async () => {
+        if (menu?.confirm !== mode) { menu.confirm = mode; render(); return; }
+        const ticket = menu.preview?.ticket;
+        menu = null;
+        render();
+        const result = await request("tp.close.execute", { mode, ticket }).catch(() => null);
+        actionError = result?.ok ? "已关闭 " + result.count + " 个标签页" : "清理预览已失效，请重试";
+        render();
+        const message = actionError;
+        setTimeout(() => { if (actionError === message) { actionError = ""; render(); } }, 3_000);
+      }, { disabled: !count, key: "close-" + mode });
+    }
+    return popup;
+  }
+
   function taskRow(task) {
     const done = checkedTask(task);
     const tint = taskStatus(task);
-    const row = element("div", "row " + tint);
+    const row = element("div", "row " + tint +
+      (task.important ? " important" : "") + (filter && !isLive(task, filter) ? " off-filter" : ""));
+    row.addEventListener("contextmenu", event => {
+      event.preventDefault(); event.stopPropagation();
+      if (event.isTrusted) openTaskMenu(task);
+    });
+    row.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") {
+        event.preventDefault(); event.stopPropagation(); if (event.isTrusted) openTaskMenu(task);
+      }
+    });
     const plate = element("i", "row-plate");
     const link = element("button", "task-open");
     link.type = "button";
@@ -273,7 +349,12 @@
       } else if (!result?.ok) check.disabled = false;
     });
     row.append(plate, link, check);
-    rowViews.push({ task, plate, name, time, title });
+    rowViews.push({ task, row, plate, name, time, title });
+    if (menu?.id === task.id && menu.version === rules.displayVersion(task)) {
+      const entry = element("div", "task-entry");
+      entry.append(row, taskMenu(task));
+      return entry;
+    }
     return row;
   }
 
@@ -321,16 +402,19 @@
     box.append(button);
     groupViews.push({ group, line });
     if (open) {
-      const tasks = filter ? group.matched : group.tasks;
+      // Explicit expand (including expand-all) reveals the whole group.
+      // Automatic filter expansion still shows matches only.
+      const tasks = filter && choices.get(group.key) !== true ? group.matched : group.tasks;
       for (const task of tasks) box.append(taskRow(task));
     }
     return box;
   }
 
   function drawRows(tasks, unavailable) {
-    const key = JSON.stringify([filter, groupMode, [...choices], unavailable, tasks.map(task => [
+    const key = JSON.stringify([filter, groupMode, [...choices], unavailable, menu, tasks.map(task => [
       rules.displayVersion(task), ui.groupFor(task, groupMode, tabGroups), task.name, task.status, task.displayStatus, task.uncertain,
-      task.checkedRevision, task.uncertain ? task.observedAt : 0, task.runAt, task.phaseAt, task.failed, task.messageUncertain
+      task.checkedRevision, task.uncertain ? task.observedAt : 0, task.runAt, task.phaseAt, task.failed, task.messageUncertain,
+      task.important, task.deadlineAt
     ])]);
     if (key === lastRows) return;
     lastRows = key;
@@ -340,13 +424,13 @@
     groupViews = [];
     groups = makeGroups(tasks);
     const content = document.createDocumentFragment();
-    if (groupMode === "dataagent" && groups.length === 1 && groups[0].name === "未分组") {
+    if (!filter && groupMode === "dataagent" && groups.length === 1 && groups[0].name === "未分组") {
       for (const task of filter ? groups[0].matched : groups[0].tasks) content.append(taskRow(task));
     } else {
       for (const group of groups) content.append(groupRow(group));
     }
     if ((!groups.length || filter && !groups.some(group => group.matched.length)) && !unavailable) {
-      content.append(element("p", "empty", filter ? "没有" + names[filter] + "的任务" : "没有正在跑的任务"));
+      content.append(element("p", "empty", filter ? "没有" + names[filter] + "的会话，点开分组可看全部" : "没有正在跑的任务"));
     }
     list.replaceChildren(content);
     list.scrollTop = priorScroll;
@@ -364,7 +448,8 @@
       const fraction = group.tasks.reduce((sum, task) => sum + progress(task, now), 0) / group.tasks.length;
       line.style.setProperty("--progress", (fraction * 100).toFixed(1) + "%");
     }
-    for (const { task, plate, name, time, title } of rowViews) {
+    for (const { task, row, plate, name, time, title } of rowViews) {
+      row.classList.toggle("deadline-overdue", !!task.deadlineAt && task.deadlineAt <= now);
       const label = timeLabel(task, now);
       const widthChanged = time.textContent.length !== label.length;
       if (time.textContent !== label) time.textContent = label;
@@ -409,11 +494,12 @@
     if (native && !document.hidden && web.conversationPage(location.href) && !host.isConnected)
       document.documentElement.append(host);
     host.hidden = native && !web.conversationPage(location.href);
-    if (toastOnly) { layoutSurface(); return; }
+    if (toastOnly) { reconcileSticky(); layoutSurface(); return; }
     if (document.hidden || host.hidden) {
       if (panelClock !== null) { clearInterval(panelClock); panelClock = null; }
       return;
     }
+    reconcileSticky();
     const now = Date.now();
     const view = rules.view(state, now, groupMode === "tab"
       ? task => Boolean(ui.groupFor(task, groupMode, tabGroups)) : undefined);
@@ -459,6 +545,7 @@
     button.addEventListener("click", event => {
       const kind = button.dataset.filter;
       filter = filter === kind ? "" : kind;
+      menu = null;
       choices.clear();
       actionError = "";
       setExpanded(true);
@@ -475,6 +562,7 @@
   blank.addEventListener("click", event => { if (event.detail === 0) toggleGroups(); });
   for (const button of groupButtons) button.addEventListener("click", () => {
     groupMode = button.dataset.mode === "tab" ? "tab" : "dataagent";
+    menu = null;
     choices.clear(); lastRows = "";
     void chrome.storage.local.set({ [ui.keys.grouping]: groupMode }).catch(() => {});
     render();
@@ -553,7 +641,11 @@
   box.addEventListener("pointerup", endDrag);
   box.addEventListener("pointercancel", endDrag);
   root.addEventListener("click", event => {
-    if (Date.now() < suppressClickUntil) { event.preventDefault(); event.stopImmediatePropagation(); }
+    if (Date.now() < suppressClickUntil) { event.preventDefault(); event.stopImmediatePropagation(); return; }
+    if (menu && !event.target.closest?.(".task-menu")) {
+      menu = null;
+      setTimeout(render, 0);
+    }
   }, true);
   root.addEventListener("keydown", event => {
     if (event.key === "Escape" && expanded) {
@@ -563,15 +655,21 @@
   });
 
   function layoutToasts() {
+    toasts.sort((a, b) => Number(b.important) - Number(a.important));
     toasts.forEach(({ button }, index) => {
       button.style.setProperty("--index", index);
       button.style.zIndex = toasts.length - index;
     });
-    layoutSurface();
+    // Replace/remove/add within the same turn before reporting the iframe
+    // height. A transient zero must not tear down a sticky successor.
+    if (!toastLayoutPending) {
+      toastLayoutPending = true;
+      queueMicrotask(() => { toastLayoutPending = false; layoutSurface(); });
+    }
   }
 
-  function removeToast(revision) {
-    const index = toasts.findIndex(item => item.revision === revision);
+  function removeToast(key) {
+    const index = toasts.findIndex(item => item.key === key);
     if (index < 0) return;
     const [item] = toasts.splice(index, 1);
     clearTimeout(item.timer);
@@ -580,26 +678,68 @@
   }
 
   function showToast(task, duration = 15_000) {
-    if (!web.id(task?.id) || !task.revision || toasts.some(item => item.revision === task.revision)) return;
+    const key = task?.eventKey || task?.revision;
+    if (!web.id(task?.id) || !task.revision || !key || toasts.some(item => item.key === key)) return;
+    const important = task.important === true;
+    if (!important && toasts.length >= 3 && toasts.every(t => t.important)) return;
     const title = oneLine(task.name);
-    const button = element("button", "toast" + (task.failed ? " stuck" : ""));
+    const toastTitle = task.title || "Agent 回话了";
+    const button = element("button", "toast" + (task.failed ? " stuck" : "") + (important ? " important" : ""));
     button.type = "button";
     button.title = title;
-    button.setAttribute("aria-label", "Agent 回话了 · " + title);
+    button.setAttribute("aria-label", toastTitle + " · " + title);
     const body = element("span", "toast-body", title);
-    button.append(element("span", "toast-title", "Agent 回话了"), body);
+    button.append(element("span", "toast-title", toastTitle), body);
     button.addEventListener("click", async () => {
       const result = await command("tp.open", task, { intent: "notice" });
-      if (rules.mayDismissNotice(result)) {
+      // Important replies are removed by durable acknowledgment, not by
+      // a click response alone. A failed or deferred jump remains retryable.
+      if (!important && (task.eventKey ? result?.ok : rules.mayDismissNotice(result))) {
         button.setAttribute("data-dismissing", "");
-        setTimeout(() => removeToast(task.revision), 110);
+        setTimeout(() => removeToast(key), 110);
       }
     });
-    toasts.unshift({ id: task.id, revision: task.revision, button, timer: setTimeout(() => removeToast(task.revision), Math.max(100, duration)) });
-    if (toasts.length > 3) removeToast(toasts.at(-1).revision);
+    toasts.unshift({ id: task.id, key, revision: task.revision, important, alertKey: task.alertKey,
+      button, timer: important ? null : setTimeout(() => removeToast(key), Math.max(100, duration)) });
+    if (toasts.length > 3) {
+      const victim = [...toasts].reverse().find(t => !t.important);
+      if (victim) removeToast(victim.key);
+      else removeToast(toasts.at(-1).key);
+    }
+    if (!toasts.some(t => t.key === key)) return;
     stack.prepend(button);
     layoutToasts();
     fitText(body, title);
+  }
+
+  function reconcileSticky() {
+    if (!styled || side || document.hidden) return;
+    const selected = rules.importantNotices(state).slice(0, 3);
+    if (frame && !toastOnly) {
+      // The ordinary host receives a boolean only, never names or IDs.
+      const signature = selected.map(t => t.revision).join("\n");
+      if (signature !== stickyActive) {
+        stickyActive = signature;
+        post({ type: "tp-frame-sticky", active: selected.length > 0 });
+      }
+      return;
+    }
+    if (!native && !toastOnly) return;
+    const revisions = new Set(selected.map(t => t.revision));
+    for (const toast of [...toasts])
+      if (toast.important && !revisions.has(toast.revision)) removeToast(toast.key);
+    for (const task of [...selected].reverse()) {
+      const ordinary = toasts.find(t => t.key === task.revision && !t.important);
+      if (ordinary) removeToast(ordinary.key);
+      showToast(task);
+    }
+  }
+
+  function eventToast(event, saved, duration) {
+    if (!rules.localAlertAccessible(saved, event) || saved.taskAlerts?.[event.key]?.eventKey !== event.eventKey) return;
+    const task = saved.tasks[event.id];
+    showToast({ id: task.id, name: task.name, revision: event.revision, eventKey: event.eventKey,
+      alertKey: event.key, title: event.title, failed: true }, duration);
   }
 
   const toastSeen = new Set();
@@ -610,25 +750,44 @@
     const result = await request("tp.surface.toasts").catch(() => null);
     if (generation !== toastRequest) return;
     toastLoaded = true;
+    // Read the authorized snapshot again; an acknowledgment may have arrived
+    // while this isolated frame was loading.
+    const epoch = stateEpoch;
+    const saved = await chrome.storage.local.get(web.keys.state).catch(() => null);
+    if (generation !== toastRequest) return;
+    if (saved && result?.ok && epoch === stateEpoch) state = saved[web.keys.state] ?? rules.blank();
+    if (result?.ok) reconcileSticky();
     for (const task of [...(result?.tasks || [])].reverse()) {
       if (toastSeen.has(task.revision)) continue;
       toastSeen.add(task.revision);
-      showToast(task, result.remaining);
+      const current = state.tasks[task.id];
+      if (current?.pending && rules.revision(current) === task.revision &&
+          rules.taskAccessible(state, current) && !rules.isDismissed(current)) showToast(task, result.remaining);
     }
+    for (const event of result?.events || []) {
+      if (toastSeen.has(event.eventKey)) continue;
+      toastSeen.add(event.eventKey);
+      eventToast(event, state, Math.max(100, 15_000 - (Date.now() - event.at)));
+    }
+    while (toastSeen.size > 128) toastSeen.delete(toastSeen.values().next().value);
     layoutSurface();
   }
 
-  let stateChanged = false;
+  let stateChanged = false, stateEpoch = 0;
   let pinChanged = false;
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     if (changes[web.keys.state]) {
       stateChanged = true;
+      stateEpoch++;
       state = changes[web.keys.state].newValue ?? rules.blank();
       for (const toast of [...toasts]) {
         const task = state.tasks[toast.id];
-        if (!task?.pending || !rules.taskAccessible(state, task) || rules.isDismissed(task) ||
-            !rules.recentNoticeActivity(task, Date.now()) || rules.revision(task) !== toast.revision) removeToast(toast.revision);
+        if (toast.alertKey) {
+          const event = state.taskAlerts?.[toast.alertKey];
+          if (!event || event.eventKey !== toast.key || !rules.localAlertAccessible(state, event)) removeToast(toast.key);
+        } else if (!toast.important && (!task?.pending || !rules.taskAccessible(state, task) || rules.isDismissed(task) ||
+            !rules.recentNoticeActivity(task, Date.now()) || rules.revision(task) !== toast.revision)) removeToast(toast.key);
       }
     }
     if (changes[pinKey]) {
@@ -671,6 +830,17 @@
       if (expanded) closePanel();
       else setExpanded(true);
       reply({ ok: true });
+    }
+    if (native && msg?.kind === "tp.local-events" && !document.hidden && web.conversationPage(location.href)) {
+      void chrome.storage.local.get(web.keys.state).then(items => {
+        if (document.hidden || !web.conversationPage(location.href)) return reply({ ok: false });
+        const saved = items[web.keys.state] ?? rules.blank(), keys = new Set(msg.keys || []);
+        for (const event of Object.values(saved.taskAlerts || {}))
+          if (keys.has(event.eventKey) && Date.now() - event.at < 15_000)
+            eventToast(event, saved, Math.max(100, 15_000 - (Date.now() - event.at)));
+        reply({ ok: true });
+      }).catch(() => reply({ ok: false }));
+      return true;
     }
     if (native && msg?.kind === "tp.replies" && !document.hidden && web.conversationPage(location.href)) {
       // Storage changes and worker messages can be delivered in either order.

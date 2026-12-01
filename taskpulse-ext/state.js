@@ -77,9 +77,101 @@
     return activity > 0 && now - activity <= NOTICE_HISTORY;
   }
 
+  // Task preferences are local metadata, independent of the reply version.
+  function trackedPreference(task) {
+    return Boolean(task && (task.important || task.deadlineAt) && !isDismissed(task));
+  }
+
+  function preferenceVisible(task, now) {
+    return recentActivity(task, now) || trackedPreference(task);
+  }
+
+  function configurable(state, task, version) {
+    return Boolean(taskAccessible(state, task) && !state.sourceUnavailable &&
+      task.listedAt === state.listAt && !task.listUncertain && !isDismissed(task) &&
+      displayVersion(task) === version);
+  }
+
+  function armedImportant(task) {
+    return Boolean(task?.important && task.pending && task.replyKey &&
+      task.replyKey !== task.importantAfterKey && !isDismissed(task));
+  }
+
+  function importantNotices(state) {
+    if (state.sourceUnavailable || state.authBlocked || authError(state.error)) return [];
+    return Object.values(state.tasks).filter(task =>
+      armedImportant(task) && taskAccessible(state, task) && task.listedAt === state.listAt &&
+      !task.listUncertain && task.importantNoticeRevision === revision(task) &&
+      task.replyVerifiedAt > 0 && task.replyVerifiedRevision === revision(task))
+      .sort((a, b) => (a.importantNoticeAt || 0) - (b.importantNoticeAt || 0) || a.id.localeCompare(b.id))
+      .map(task => ({ id: task.id, name: task.name, revision: revision(task), failed: !!task.failed, important: true }));
+  }
+
+  // Deadline reminders use the local clock. A newly verified successful
+  // reply satisfies this deadline; a failed/old reply does not.
+  function deadlineSatisfied(task) {
+    return Boolean(task.deadlineAt && task.replyKey && task.replyKey !== task.deadlineAfterKey &&
+      !task.failed && verifiedReply(task) && task.replyVerifiedAt >= (task.deadlineSetAt || 0) &&
+      task.replyVerifiedRevision === revision(task));
+  }
+
+  const closeModes = { idle: 0, "1h": 3600_000, "6h": 6 * 3600_000, "24h": 24 * 3600_000 };
+  function closeEligible(state, task, now, mode) {
+    if (!Object.hasOwn(closeModes, mode) || !taskFresh(state, task, now) ||
+        task.status !== "seen" || task.pending || task.runAt || task.awaitingReply ||
+        task.messageUncertain || task.important || task.deadlineAt ||
+        !task.messageObservedAt || now - task.messageObservedAt > timing.queueStale ||
+        task.messageUpdate !== task.update) return false;
+    // Only verified idle observations may be used; pending replies are
+    // intentionally protected even though the desktop cleanup allows more.
+    const last = Math.max(lastActivity(task), task.acked || 0, task.dismissedAt || 0, task.viewedAt || 0);
+    return !!last && now - last >= closeModes[mode];
+  }
+
+  function alertIdentity(task, kind, stamp) {
+    return [kind, task.id, task.agentId, stamp].join("/");
+  }
+
+  function localAlertValid(state, event) {
+    const task = state.tasks[event?.id];
+    if (!task || task.agentId !== event.agentId || isDismissed(task)) return false;
+    if (event.kind === "deadline") return task.deadlineAt === event.stamp && !deadlineSatisfied(task);
+    return event.kind === "stuck" && task.status === "stuck" && !task.failed &&
+      task.runAt === event.stamp;
+  }
+
+  function localAlertAccessible(state, event) {
+    const task = state.tasks[event?.id];
+    return localAlertValid(state, event) && taskAccessible(state, task) &&
+      !state.sourceUnavailable && task.listedAt === state.listAt && !task.listUncertain;
+  }
+
+  function localAlertCandidates(state, now) {
+    const events = [];
+    for (const task of Object.values(state.tasks)) {
+      if (!taskAccessible(state, task) || state.sourceUnavailable ||
+          task.listedAt !== state.listAt || task.listUncertain || isDismissed(task)) continue;
+      if (task.deadlineAt && task.deadlineAt <= now && !deadlineSatisfied(task) &&
+          (!task.deadlineNotifiedAt || now - task.deadlineNotifiedAt >= 30 * 60_000)) {
+        events.push({ kind: "deadline", stamp: task.deadlineAt, title: "任务设定时间已到", task });
+      }
+      // A long-unread reply already owns its ordinary reply reminder.
+      // Only a still-running stuck phase adds a separate alert.
+      const phase = task.runAt;
+      if (task.status === "stuck" && !task.failed && phase && phase !== task.stuckAlertPhase &&
+          taskFresh(state, task, now) && !task.messageUncertain) {
+        events.push({ kind: "stuck", stamp: phase, title: "任务疑似卡住", task });
+      }
+    }
+    return events.map(({kind, stamp, title, task}) => ({
+      key: alertIdentity(task, kind, stamp), eventKey: alertIdentity(task, kind, stamp) + "/" + now,
+      kind, stamp, title, id: task.id, agentId: task.agentId, revision: revision(task), at: now
+    }));
+  }
+
   function canDismiss(state, task, now) {
     if (!taskAccessible(state, task) || task.listedAt !== state.listAt ||
-        !recentActivity(task, now) || isDismissed(task)) return false;
+        !preferenceVisible(task, now) || isDismissed(task)) return false;
     const uncertain = !taskFresh(state, task, now) || task.messageUncertain;
     return Boolean(uncertain || (!task.runAt && !task.awaitingReply && task.status !== "running"));
   }
@@ -89,10 +181,10 @@
       dismissedNoticeRevision: revision(task), dismissedAt: now };
   }
 
-  function acknowledge(task) {
+  function acknowledge(task, now = Date.now()) {
     return {
       ...task, acked: Math.max(task.acked || 0, task.replyAt || task.replyUpdate || 0),
-      readRevision: revision(task),
+      readRevision: revision(task), viewedAt: now,
       readKeys: [...new Set([...(task.readKeys || []), ...(task.replyKeys || []), task.replyKey].filter(Boolean))].slice(-64),
       pending: false, phaseAt: 0,
       status: task.status === "attention" || (task.status === "stuck" && !task.runAt) ? "seen" : task.status
@@ -188,7 +280,7 @@
   }
 
   function activeTask(task) {
-    return Boolean(task && (task.runAt || task.awaitingReply || task.pending || task.messageUncertain));
+    return Boolean(task && (task.runAt || task.awaitingReply || task.pending || task.messageUncertain || trackedPreference(task)));
   }
 
   // A bounded list is not proof that an already observed task was deleted.
@@ -419,9 +511,15 @@
         // The reply's creation timestamp is not a revalidation timestamp.
         task.replyVerifiedAt = Math.max(task.replyVerifiedAt || 0, task.observedAt);
         task.replyVerifiedRevision = revision(task);
+        if (deadlineSatisfied(task)) {
+          delete task.deadlineAt;
+          delete task.deadlineAfterKey;
+          delete task.deadlineSetAt;
+          delete task.deadlineNotifiedAt;
+        }
         if (cid === activeId && task.status === "attention") {
           // Auto-read must also apply to a reply that has already been notified.
-          task = acknowledge(task);
+          task = acknowledge(task, now);
         } else if (!isDismissed(task) && recentNoticeActivity(task, now) && task.notified !== task.replyKey) {
           task.notified = task.replyKey;
           replies.push(task);
@@ -445,7 +543,7 @@
     const tasks = [];
     for (const task of Object.values(state.tasks)) {
       if (task.listedAt !== state.listAt || !taskAccessible(state, task) ||
-          !recentActivity(task, now) || isDismissed(task) || !include(task)) continue;
+          !preferenceVisible(task, now) || isDismissed(task) || !include(task)) continue;
       const uncertain = !taskFresh(state, task, now) || task.messageUncertain;
       // Keep DS's confirmed-unread presentation, but use confirmation
       // evidence rather than server creation time after a recovery fence.
@@ -473,5 +571,6 @@
     return { counts, tasks, stale, offline, error };
   }
 
-  globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, stuckMs: STUCK };
+  globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, configurable, trackedPreference, armedImportant,
+    importantNotices, closeModes, closeEligible, localAlertCandidates, localAlertValid, localAlertAccessible, stuckMs: STUCK };
 })();
