@@ -2648,3 +2648,206 @@ test("low-load native observer is passive, scope-limited and separates possible 
   assert.equal(snapshot.unknownStatus.queue, 1);
   assert.ok(!JSON.stringify(snapshot).includes("42"));
 });
+
+
+// Desktop parity regressions: all metadata actions are exact-version and
+// use the existing state lane. No real DataAgent data or tabs are touched.
+const localNotices = app => [...app.notices.keys()].filter(key => key.startsWith("tp-local:"));
+const stickyNotices = app => rules.importantNotices(app.local.data[web.keys.state]);
+const taskPreference = (app, kind, fields = {}, cid = id) => app.send({
+  kind, id: cid, version: rules.displayVersion(app.local.data[web.keys.state].tasks[cid]), ...fields
+});
+
+test("desktop parity: important marker applies only to later replies, survives restart and old notification navigation", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { message: message(old, now, "history") }));
+  await app.deliver(replyReport(now + 5_000, now + 1_000, "A"));
+  const a = exactRevision(app);
+  assert.equal((await taskPreference(app, "tp.important", { enabled: true })).ok, true);
+  assert.equal(stickyNotices(app).length, 0, "arming must not promote an existing old reply");
+  await app.deliver(report(now + 7_000, row(now + 1_000), { busy: true }));
+  await app.deliver(replyReport(now + 11_000, now + 10_000, "B"));
+  const b = exactRevision(app);
+  assert.notEqual(a, b);
+  assert.equal(stickyNotices(app)[0].revision, b);
+  assert.equal(stickyNotices(app)[0].important, true);
+  const restarted = worker({ local: app.local.data, session: app.session.data, notices: [...app.notices] });
+  restarted.setClock(now + 32_000);
+  assert.equal(stickyNotices(restarted)[0].revision, b);
+  restarted.tabs.push({ id: 9, windowId: 1, active: false, status: "complete", url: web.conversationUrl(id, agent) });
+  assert.equal((await restarted.send({ kind: "tp.open", id, revision: a, intent: "notice" })).ok, true);
+  assert.equal(currentTask(restarted).pending, true);
+  assert.equal(stickyNotices(restarted)[0].revision, b);
+  assert.equal((await restarted.send({ kind: "tp.open", id, revision: b, intent: "notice" })).ok, true);
+  assert.equal(stickyNotices(restarted).length, 0);
+  assert.equal(currentTask(restarted).important, true, "desktop-compatible flag remains enabled for future runs");
+});
+
+test("desktop parity: important reminder hides on account loss and restores only after fresh authorization", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { message: message(old, now, "history") }));
+  assert.equal((await taskPreference(app, "tp.important", { enabled: true })).ok, true);
+  await app.deliver(replyReport(now + 5_000, now + 1_000, "new"));
+  assert.equal(stickyNotices(app).length, 1);
+  await app.deliver(report(now + 10_000, row(now + 1_000), { busy: null, error: "HTTP 401" }));
+  assert.equal(stickyNotices(app).length, 0);
+  assert.equal(currentTask(app).pending, true);
+  await app.deliver(replyReport(now + 15_000, now + 1_000, "new"));
+  assert.equal(stickyNotices(app).length, 1);
+  assert.equal((await taskPreference(app, "tp.important", { enabled: false })).ok, true);
+  assert.equal(stickyNotices(app).length, 0);
+  assert.equal(currentTask(app).pending, true, "canceling importance must not mark the reply read");
+});
+
+test("desktop parity: foreground auto-read remains authoritative for important successful replies", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { message: message(old, now, "history") }));
+  await taskPreference(app, "tp.important", { enabled: true });
+  app.tabs[0].url = web.conversationUrl(id, agent);
+  await app.deliver(replyReport(now + 5_000, now + 1_000, "new"));
+  assert.equal(currentTask(app).pending, false);
+  assert.equal(stickyNotices(app).length, 0);
+  assert.equal(app.notices.size, 0);
+});
+
+test("desktop parity: all important pending replies survive the three-slot presentation capacity", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { message: message(old, now, "history") }));
+  await taskPreference(app, "tp.important", { enabled: true });
+  await app.deliver(replyReport(now + 5_000, now + 1_000, "new"));
+  const state = app.local.data[web.keys.state];
+  for (let n = 43; n <= 46; n++) {
+    const t = { ...state.tasks[id], id: String(n), name: "important " + n, importantNoticeAt: now + n };
+    t.replyVerifiedRevision = t.importantNoticeRevision = rules.revision(t);
+    state.tasks[t.id] = t;
+  }
+  assert.equal(rules.importantNotices(state).length, 5);
+  assert.equal(rules.importantNotices(state).slice(0, 3).length, 3);
+  state.tasks["43"].pending = false;
+  assert.equal(rules.importantNotices(state).length, 4);
+  assert.ok(rules.importantNotices(state).slice(0, 3).some(t => t.id === "46"));
+});
+
+test("desktop parity: marked old rows stay monitored without changing counts or the default display window", () => {
+  const tracker = timeline(), earlier = now - 25 * 3600_000;
+  const r = tracker.next(report(now, row(earlier, earlier), { message: message(earlier, now, "history") }));
+  const original = r.state.tasks[id];
+  assert.equal(rules.view(r.state, now).tasks.length, 0);
+  original.important = true;
+  assert.equal(rules.view(r.state, now).tasks.length, 1);
+  assert.deepEqual(rules.view(r.state, now).counts, { running: 0, attention: 0, stuck: 0 });
+  assert.ok(rules.reportRows([], r.state.tasks, now).some(t => t.id === id && t.retained));
+  original.important = false;
+  assert.equal(rules.view(r.state, now).tasks.length, 0);
+});
+
+test("desktop parity: deadline uses local clock through an outage, deduplicates, and clears on successful new reply", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { busy: true }));
+  assert.equal((await taskPreference(app, "tp.deadline", { minutes: 7 })).ok, false);
+  assert.equal((await taskPreference(app, "tp.deadline", { minutes: 10 })).ok, true);
+  assert.equal(currentTask(app).deadlineAt, now + 600_000);
+  await app.deliver(report(now + 599_000, row(), { busy: null, error: "HTTP 503" }));
+  assert.equal(localNotices(app).length, 0);
+  await app.deliver(report(now + 601_000, row(), { busy: null, error: "HTTP 503" }));
+  assert.equal(localNotices(app).length, 1);
+  const key = localNotices(app)[0], firstAt = currentTask(app).deadlineNotifiedAt;
+  assert.equal(app.notices.get(key).title, "TaskPulse · 任务设定时间已到");
+  await app.deliver(report(now + 605_000, row(), { busy: null, error: "HTTP 503" }));
+  assert.equal(currentTask(app).deadlineNotifiedAt, firstAt);
+  const restart = worker({ local: app.local.data, session: app.session.data, notices: [...app.notices] });
+  await restart.deliver(replyReport(now + 610_000, now + 609_000, "completed"));
+  assert.equal(currentTask(restart).deadlineAt, undefined);
+  assert.equal(localNotices(restart).length, 0);
+});
+
+test("desktop parity: deadline cancellation clears its own alert, failed replies do not satisfy it", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { busy: true }));
+  await taskPreference(app, "tp.deadline", { minutes: 10 });
+  const update = now + 1000;
+  await app.deliver(report(now + 5000, row(update), {
+    message: message(update, now + 5000, "failure", { failed: true, atMessage: update }) }));
+  assert.ok(currentTask(app).deadlineAt);
+  await app.deliver(report(now + 601_000, row(update), { busy: null, queueError: true }));
+  assert.equal(localNotices(app).length, 1);
+  assert.equal((await taskPreference(app, "tp.deadline", { minutes: 0 })).ok, true);
+  assert.equal(localNotices(app).length, 0);
+  assert.equal(currentTask(app).pending, true);
+});
+
+test("desktop parity: stuck alert fires once per confirmed phase, failed reply keeps original notice", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { busy: true }));
+  await app.deliver(report(now + 15 * 60_000, row(), { busy: true }));
+  await app.deliver(report(now + 30 * 60_000, row(), { busy: true }));
+  assert.equal(localNotices(app).length, 1);
+  assert.ok(localNotices(app)[0].startsWith("tp-local:stuck/"));
+  const phase = currentTask(app).stuckAlertPhase;
+  await app.deliver(report(now + 30 * 60_000 + 5_000, row(), { busy: true }));
+  assert.equal(currentTask(app).stuckAlertPhase, phase);
+  assert.equal(localNotices(app).length, 1);
+  const at = now + 30 * 60_000 + 10_000;
+  await app.deliver(report(at, row(at - 1), { message: message(at - 1, at, "failed", { failed: true, atMessage: at - 1 }) }));
+  assert.equal(localNotices(app).length, 0);
+  assert.equal([...app.notices.keys()].filter(key => key.startsWith("tp-reply:")).length, 1);
+});
+
+test("desktop parity: batch cleanup previews exact inactive verified tabs, protects work and revalidates URL/version", async () => {
+  const app = worker(), earlier = now - 2 * 3600_000;
+  await app.deliver(report(now, row(earlier, earlier), { message: message(earlier, now, "old") }));
+  const state = app.local.data[web.keys.state], original = state.tasks[id];
+  for (const [cid, patch] of [["43", {pending: true}], ["44", {important: true}], ["45", {runAt: now, status:"running"}],
+      ["46", {queueError: true}], ["47", {deadlineAt: now + 60_000}], ["48", {}], ["49", {}], ["50", {}], ["51", {messageObservedAt:0}]]) {
+    state.tasks[cid] = { ...original, ...patch, id: cid };
+  }
+  const tabs = [id, "43","44","45","46","47","48","49","50","51"].map(cid => ({
+    id: Number(cid) + 100, windowId: 2, active: cid === "48", status: "complete", url: web.conversationUrl(cid, agent)
+  }));
+  app.tabs.push(...tabs);
+  app.tabs.push({ id: 301, active: false, pinned: true, status: "complete", url: web.conversationUrl(id, agent) });
+  app.tabs.push({ id: 302, active: false, audible: true, status: "complete", url: web.conversationUrl(id, agent) });
+  app.tabs.push({ id: 300, active: false, status: "complete", url: "https://example.com/?conversationId=42" });
+  const removed = [];
+  app.chrome.tabs.remove = async tabId => { removed.push(tabId); app.tabs.splice(app.tabs.findIndex(t => t.id === tabId), 1); };
+  const preview = await app.send({ kind: "tp.close.preview" });
+  assert.deepEqual(JSON.parse(JSON.stringify(preview.counts)), { idle: 3, "1h": 3, "6h": 0, "24h": 0 });
+  assert.equal((await app.send({kind: "tp.close.execute", mode:"idle", ticket:"wrong"})).ok, false);
+  tabs.find(t => t.id === 149).url = web.conversationUrl("55", agent);
+  state.tasks["50"].update++;
+  const closed = await app.send({kind: "tp.close.execute", mode:"idle", ticket:preview.ticket});
+  assert.deepEqual(JSON.parse(JSON.stringify(closed)), {ok:true,count:1});
+  assert.deepEqual(removed, [142]);
+  assert.ok(app.tabs.some(t => t.id === 7), "collector must survive");
+  assert.equal((await app.send({kind:"tp.close.execute",mode:"idle",ticket:preview.ticket})).ok,false);
+});
+
+test("desktop parity: menu actions require current task version and authorized surface", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { busy: true }));
+  const version = rules.displayVersion(currentTask(app));
+  await app.deliver(replyReport(now + 5000, now + 1000, "new"));
+  assert.equal((await app.send({kind:"tp.important",id,version,enabled:true})).ok,false);
+  const outside = { id:"unit", frameId:4, url:"surface.html", tab:{id:900,url:"https://example.com/"} };
+  assert.equal((await app.send({kind:"tp.close.preview",token:"fake"},outside)).ok,false);
+  assert.equal(currentTask(app).important, undefined);
+});
+
+
+test("desktop parity: visiting a running stuck alert permits a later foreground reply to auto-read", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { busy: true }));
+  await app.deliver(report(now + 15 * 60_000, row(), { busy: true }));
+  await app.deliver(report(now + 30 * 60_000, row(), { busy: true }));
+  const ticket = localNotices(app)[0];
+  assert.ok(ticket?.startsWith("tp-local:stuck/"));
+  app.tabs.push({ id: 9, windowId: 1, active: false, status: "complete", url: web.conversationUrl(id, agent) });
+  app.chrome.notifications.onClicked.listeners[0](ticket);
+  await until(() => !app.notices.has(ticket), "stuck event click landed");
+  assert.equal(app.tabs.find(t => t.active).id, 9);
+  assert.equal(Object.keys(app.session.data["tp-web-jump-tabs-v1"] || {}).length, 0);
+  const at = now + 30 * 60_000 + 5_000;
+  await app.deliver(replyReport(at, at - 1_000, "finished-after-visit"));
+  assert.equal(currentTask(app).pending, false);
+  assert.equal(app.notices.size, 0);
+});

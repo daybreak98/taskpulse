@@ -225,6 +225,9 @@
       if (msg.type === "tp-frame-ready") {
         sendGeometry();
         if (pendingOpen) { pendingOpen = false; signalFrame(panel, { type: "tp-host-open" }); }
+      } else if (msg.type === "tp-frame-sticky" && msg.active === true) {
+        pendingToast = true;
+        mountToast();
       } else if (msg.type === "tp-frame-size") sizePanel(msg.expanded, msg.panelHeight);
       else if (msg.type === "tp-frame-drag-start") startDrag(msg);
       else if (msg.type === "tp-frame-drag" && dragStart?.gesture === msg.gesture) {

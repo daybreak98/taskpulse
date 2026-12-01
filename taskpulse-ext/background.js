@@ -5,6 +5,8 @@ const web = globalThis.TaskPulseWeb;
 const rules = globalThis.TaskPulseState;
 const ALARM = "tp-web-sync";
 const REPLY_NOTICE = "tp-reply:";
+const LOCAL_NOTICE = "tp-local:";
+const closeTickets = new Map();
 const deliveryReceipts = new Set();
 const contentFiles = chrome.runtime.getManifest().content_scripts[0].js;
 // One navigation job per exact reply; different revisions never share a result.
@@ -111,6 +113,7 @@ async function markSourceUnavailable() {
     state.revalidateAfter = Math.max(state.revalidateAfter || 0, Date.now());
     await saveState(state);
     await updateBadge(state);
+    await syncLocalAlerts(state);
   }
 }
 
@@ -480,6 +483,88 @@ async function deliverNotices(state) {
   }
 }
 
+// Publish durable important notices only AFTER ordinary foreground-read
+// reconciliation. Reopening a tab reconstructs them from this state.
+async function publishImportant(state) {
+  let changed = false;
+  const now = Date.now();
+  for (const task of Object.values(state.tasks)) {
+    if (!rules.armedImportant(task) || !freshTask(state, task, now) ||
+        !rules.canAcknowledge(task) || task.replyVerifiedRevision !== rules.revision(task)) continue;
+    const revision = rules.revision(task);
+    if (task.importantNoticeRevision !== revision) {
+      task.importantNoticeRevision = revision;
+      task.importantNoticeAt = now;
+      changed = true;
+    }
+  }
+  if (changed) await saveState(state);
+}
+
+async function syncLocalAlerts(state) {
+  const now = Date.now(), events = rules.localAlertCandidates(state, now);
+  const alerts = state.taskAlerts || {};
+  if (!events.length && !Object.keys(alerts).length) return;
+  let changed = false;
+  const clear = [];
+  for (const [key, event] of Object.entries(alerts)) {
+    if (!rules.localAlertValid(state, event) || now - event.at > 48 * 3600_000) {
+      delete alerts[key]; clear.push(LOCAL_NOTICE + key); changed = true;
+    } else if (!rules.localAlertAccessible(state, event) && !event.hidden) {
+      // Clear even a crash-interrupted delivery; retain the event for
+      // a revalidated account and exact phase.
+      event.osSent = false; event.hidden = true;
+      clear.push(LOCAL_NOTICE + key); changed = true;
+    } else if (rules.localAlertAccessible(state, event) && event.hidden) {
+      delete event.hidden; changed = true;
+    }
+  }
+  for (const event of events) {
+    const task = state.tasks[event.id];
+    if (event.kind === "deadline") task.deadlineNotifiedAt = now;
+    else task.stuckAlertPhase = event.stamp;
+    alerts[event.key] = event;
+    changed = true;
+  }
+  if (changed) {
+    state.taskAlerts = alerts;
+    await saveState(state);
+  }
+  await Promise.allSettled(clear.map(key => chrome.notifications.clear(key)));
+  const eligible = Object.values(alerts).filter(event => rules.localAlertAccessible(state, event));
+  if (!eligible.length) return;
+  // A separate ID namespace avoids interfering with exact reply receipts.
+  if (eligible.some(event => !event.osSent && !(event.retryAt > now))) {
+    let granted = false;
+    try { granted = await chrome.notifications.getPermissionLevel() === "granted"; } catch {}
+    for (const event of eligible) {
+      if (event.osSent || event.retryAt > now) continue;
+      event.retryAt = now + 30_000;
+      if (granted) {
+        try {
+          await chrome.notifications.create(LOCAL_NOTICE + event.key, {
+            type: "basic", iconUrl: chrome.runtime.getURL("icon.png"),
+            title: "TaskPulse · " + event.title, message: state.tasks[event.id].name
+          });
+          event.osSent = true;
+        } catch (error) { info(error); }
+      }
+      changed = true;
+    }
+  }
+  const pageEvents = eligible.filter(event => !event.pageSent && now - event.at < 15_000);
+  if (pageEvents.length) {
+    for (const event of pageEvents) event.pageSent = true;
+    changed = true;
+  }
+  if (changed) await saveState(state);
+  if (pageEvents.length) {
+    const page = await foregroundTab();
+    if (page && isPage(page)) await signal(page.id, { kind: "tp.local-events", keys: pageEvents.map(e => e.eventKey) });
+    else if (page) await surfaces.notifyEvents(page, pageEvents).catch(info);
+  }
+}
+
 async function syncNotices(state) {
   await persistForegroundRead(state);
   // All these operations run in the state lane. Reconcile again after the
@@ -487,6 +572,8 @@ async function syncNotices(state) {
   try { await deliverNotices(state); } catch (error) { info(error); }
   await persistForegroundRead(state);
   await Promise.allSettled([clearReadNotices(state), updateBadge(state)]);
+  await publishImportant(state);
+  await syncLocalAlerts(state);
 }
 
 async function acknowledge(state, task, checked = false, jumpToken = "") {
@@ -545,9 +632,11 @@ async function acceptReport(msg, sender) {
     await saveState(next);
     updateFastWake(leader, next, msg.payload.hidden);
     await syncNotices(next);
+    const sticky = new Set(rules.importantNotices(next).map(notice => notice.revision));
     const pendingReplies = replies.filter(task => {
       const current = noticeTask(next, rules.revision(task));
-      return freshTask(next, current) && rules.canAcknowledge(current);
+      return freshTask(next, current) && rules.canAcknowledge(current) &&
+        !sticky.has(rules.revision(current));
     });
     const currentPage = pendingReplies.length ? await foregroundTab() : null;
     if (currentPage && isPage(currentPage)) await signal(currentPage.id, {
@@ -759,6 +848,91 @@ async function dismissTask(id, version) {
   return { ok: true, dismissedAt: now };
 }
 
+async function configureTask(msg) {
+  if (!web.id(msg.id) || typeof msg.version !== "string" || msg.version.length > 4096) return { ok: false };
+  const state = await getState(), task = state.tasks[msg.id];
+  if (!rules.configurable(state, task, msg.version)) return { ok: false };
+  const now = Date.now();
+  if (msg.kind === "tp.important") {
+    if (typeof msg.enabled !== "boolean") return { ok: false };
+    if (Boolean(task.important) === msg.enabled) return { ok: true };
+    task.important = msg.enabled;
+    task.importantAfterKey = task.replyKey || "";
+    delete task.importantNoticeRevision;
+    delete task.importantNoticeAt;
+  } else if (msg.kind === "tp.deadline") {
+    if (![0, 10, 30, 60].includes(msg.minutes)) return { ok: false };
+    if (msg.minutes) {
+      task.deadlineAt = now + msg.minutes * 60_000;
+      task.deadlineSetAt = now;
+      task.deadlineAfterKey = task.replyKey || "";
+    } else {
+      delete task.deadlineAt;
+      delete task.deadlineSetAt;
+      delete task.deadlineAfterKey;
+    }
+    delete task.deadlineNotifiedAt;
+  } else return { ok: false };
+  await saveState(state);
+  await syncLocalAlerts(state);
+  return { ok: true };
+}
+
+// Preview/execute deliberately operates on verified snapshots, never accepts
+// arbitrary tab IDs from the UI, and never closes the active tab or collector.
+const closeOwner = sender => [sender.tab?.id ?? "side", sender.frameId ?? 0, sender.documentId || sender.url || ""].join("/");
+async function closeCandidates(state, mode, now, tabs, leader) {
+  if (!Object.hasOwn(rules.closeModes, mode)) return [];
+  return tabs.filter(tab => {
+    const task = state.tasks[web.conversationId(tab.url)];
+    return isReady(tab) && tab.active === false && !tab.pinned && !tab.audible && tab.id !== leader?.tabId &&
+      !opening.has(task?.id) && !jumpTabs.has(tab.id) &&
+      task && matchesConversation(tab, task.id, task.agentId) &&
+      rules.closeEligible(state, task, now, mode);
+  }).map(tab => {
+    const task = state.tasks[web.conversationId(tab.url)];
+    return { tabId: tab.id, url: tab.url, cid: task.id, version: rules.displayVersion(task) };
+  });
+}
+async function previewClose(sender) {
+  await jumpReady;
+  const state = await getState(), now = Date.now();
+  const plans = {}, tabs = await pages(), leader = await getLeader();
+  for (const mode of Object.keys(rules.closeModes)) plans[mode] = await closeCandidates(state, mode, now, tabs, leader);
+  // One short-lived ticket per caller, with a bounded registry.
+  const owner = closeOwner(sender), token = crypto.randomUUID();
+  closeTickets.delete(owner);
+  closeTickets.set(owner, { token, plans, until: now + 30_000 });
+  while (closeTickets.size > 16) closeTickets.delete(closeTickets.keys().next().value);
+  return { ok: true, ticket: token, counts: Object.fromEntries(Object.entries(plans).map(([k,v]) => [k,v.length])) };
+}
+async function executeClose(msg, sender) {
+  const owner = closeOwner(sender), plan = closeTickets.get(owner);
+  if (!plan || plan.token !== msg.ticket || plan.until < Date.now() ||
+      !Object.hasOwn(plan.plans, msg.mode)) return { ok: false };
+  closeTickets.delete(owner);
+  let count = 0;
+  for (const saved of plan.plans[msg.mode]) {
+    const state = await getState();
+    const task = state.tasks[saved.cid];
+    const leader = await getLeader();
+    const tab = await chrome.tabs.get(saved.tabId).catch(() => null);
+    if (!task || !tab || !isReady(tab) || tab.active !== false || tab.pinned || tab.audible || tab.id === leader?.tabId ||
+        tab.url !== saved.url || !matchesConversation(tab, task.id, task.agentId) ||
+        opening.has(task.id) || jumpTabs.has(tab.id) ||
+        rules.displayVersion(task) !== saved.version || !rules.closeEligible(state, task, Date.now(), msg.mode)) continue;
+    try { await chrome.tabs.remove(tab.id); count++; } catch {}
+  }
+  return { ok: true, count };
+}
+
+function taskMenuAction(msg, sender) {
+  if (msg.kind === "tp.close.preview") return serialize(() => previewClose(sender));
+  if (msg.kind === "tp.close.execute") return serialize(() => executeClose(msg, sender));
+  return serialize(() => configureTask(msg));
+}
+const taskMenuKinds = ["tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute"];
+
 async function userVisit(id, sender, visitAt) {
   await jumpReady;
   const guard = jumpTabs.get(sender.tab.id);
@@ -793,12 +967,13 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   else if (surfaces.candidate(sender)) {
     if (msg.kind === "tp.surface.attach") reply = surfaces.attach(sender, msg.token);
     else if (msg.kind === "tp.surface.toasts") reply = surfaces.toastData(sender, msg.token);
-    else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings"].includes(msg.kind)) {
+    else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings", ...taskMenuKinds].includes(msg.kind)) {
       reply = surfaces.validate(sender, msg.token).then(allowed => {
         if (!allowed) return { ok: false, surfaceInvalid: true };
         if (msg.kind === "tp.open") return openTask(msg.id, msg.revision, false, msg.intent);
         if (msg.kind === "tp.check") return serialize(() => markChecked(msg.id, msg.revision, msg.checked));
         if (msg.kind === "tp.dismiss") return serialize(() => dismissTask(msg.id, msg.version));
+        if (taskMenuKinds.includes(msg.kind)) return taskMenuAction(msg, sender);
         return chrome.runtime.openOptionsPage().then(() => ({ ok: true }));
       });
     }
@@ -821,6 +996,11 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.kind === "tp.open") reply = openTask(msg.id, msg.revision, false, msg.intent);
   if (msg.kind === "tp.check") reply = serialize(() => markChecked(msg.id, msg.revision, msg.checked));
   if (msg.kind === "tp.dismiss") reply = serialize(() => dismissTask(msg.id, msg.version));
+  if (taskMenuKinds.includes(msg.kind)) reply = (async () => {
+    const actual = await chrome.tabs.get(sender.tab.id).catch(() => null);
+    if (!isReady(actual) || sender.url && actual.url !== sender.url) return { ok: false };
+    return taskMenuAction(msg, sender);
+  })();
   if (msg.kind === "tp.visit" && !opening.has(msg.id)) {
     const visitAt = Number(msg.at) || Date.now();
     reply = serialize(() => userVisit(msg.id, sender, visitAt));
@@ -852,6 +1032,17 @@ chrome.notifications.onClosed?.addListener(id => {
   void recordDelivery(id).catch(info);
 });
 chrome.notifications.onClicked.addListener(id => {
+  if (id.startsWith(LOCAL_NOTICE)) {
+    void (async () => {
+      const state = await getState(), event = state.taskAlerts?.[id.slice(LOCAL_NOTICE.length)];
+      if (!event || !rules.localAlertAccessible(state, event)) return;
+      // Clock/stuck events are deliberate row visits, not read tickets
+      // for a future reply. An obsolete version is still fenced by openTask.
+      const result = await openTask(event.id, event.revision, false, "row");
+      if (result?.ok) await chrome.notifications.clear(id);
+    })().catch(info);
+    return;
+  }
   if (!id.startsWith(REPLY_NOTICE)) return;
   const revision = id.slice(REPLY_NOTICE.length);
   // Start the navigation immediately, so opening protects this conversation

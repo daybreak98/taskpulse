@@ -325,7 +325,7 @@
   // rows and the existing fast paths for activity. Never extend freshness.
   function cold(row, sample) {
     const task = trackedTasks[row.id], probe = probes.get(row.id);
-    return !row.retained && !opened.has(row.id) && !!task &&
+    return !row.retained && !opened.has(row.id) && !!task && !TaskPulseState.trackedPreference(task) &&
       task.status === "seen" && !task.pending && !task.runAt && !task.awaitingReply &&
       !task.messageUncertain && !task.queueError && !task.listUncertain && !task.accessDeniedAt &&
       !sample.errorAt && !sample.awaiting && TaskPulseState.queueBusy(sample.queue) === false &&

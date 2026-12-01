@@ -85,18 +85,19 @@
       const session = await validate(sender, token);
       if (session?.mode !== "frame") return { ok: false, surfaceInvalid: true };
       const key = ui.keys.toast(session.tabId);
-      const notice = (await chrome.storage.session.get(key))[key];
-      if (!notice || Date.now() - notice.at > 15_000) return { ok: true, tasks: [] };
-      const state = await getState();
+      const notice = (await chrome.storage.session.get(key))[key] || {};
+      const now = Date.now(), state = await getState();
       const tasks = [];
-      for (const revision of notice.revisions || []) {
+      for (const revision of now - (notice.at || 0) <= 15_000 ? notice.revisions || [] : []) {
         const task = state.tasks[revision.split("/")[0]];
         if (task?.pending && rules.taskFresh(state, task, Date.now()) &&
             rules.canAcknowledge(task) && !rules.isDismissed(task) &&
             rules.recentNoticeActivity(task, Date.now()) && rules.revision(task) === revision)
           tasks.push({ id: task.id, name: task.name, revision, failed: task.failed });
       }
-      return { ok: true, tasks, remaining: Math.max(0, 15_000 - (Date.now() - notice.at)) };
+      const events = Object.values(state.taskAlerts || {}).filter(event =>
+        (notice.eventKeys || []).includes(event.eventKey) && now - event.at < 15_000 && rules.localAlertAccessible(state, event));
+      return { ok: true, tasks, events, remaining: Math.max(0, 15_000 - (now - (notice.at || 0))) };
     }
     async function probeHost(tabId) {
       const probe = await signal(tabId, { kind: "tp.surface-probe" });
@@ -150,7 +151,18 @@
     async function notify(tab, tasks) {
       if (!tasks.length || !await authorized(tab)) return false;
       const key = ui.keys.toast(tab.id);
-      await chrome.storage.session.set({ [key]: { at: Date.now(), revisions: tasks.slice(0, 3).map(t => rules.revision(t)) } });
+      const previous = (await chrome.storage.session.get(key))[key] || {};
+      await chrome.storage.session.set({ [key]: { ...previous, at: Date.now(), revisions: tasks.slice(0, 3).map(t => rules.revision(t)) } });
+      if (!await ensure(tab)) return false;
+      return !!(await signal(tab.id, { kind: "tp.surface-notice" }))?.ok;
+    }
+
+    async function notifyEvents(tab, events) {
+      if (!events.length || !await authorized(tab)) return false;
+      const key = ui.keys.toast(tab.id);
+      const previous = (await chrome.storage.session.get(key))[key] || {};
+      const eventKeys = [...new Set([...(previous.eventKeys || []), ...events.map(event => event.eventKey)])].slice(-16);
+      await chrome.storage.session.set({ [key]: { ...previous, eventKeys } });
       if (!await ensure(tab)) return false;
       return !!(await signal(tab.id, { kind: "tp.surface-notice" }))?.ok;
     }
@@ -253,7 +265,7 @@
       void registrationWrite(tabId, () => chrome.storage.session.remove(ui.keys.surface(tabId))).catch(() => {});
       void chrome.storage.session.remove(ui.keys.toast(tabId)).catch(() => {});
     });
-    return { candidate, topSender, register, validate, attach, toastData, ensure, notify, toolbar, install,
+    return { candidate, topSender, register, validate, attach, toastData, ensure, notify, notifyEvents, toolbar, install,
       scheduleGroups, activate, reconcile, refreshGroups, enabled: () => surfaceEnabled === true };
   }
   globalThis.TaskPulseSurfaceWorker = { create };

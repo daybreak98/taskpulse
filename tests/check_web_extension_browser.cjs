@@ -609,6 +609,18 @@ async function trial() {
     const resumedCounter = resumedFrame.locator(root + " .panel .horizontal");
     await resumedCounter.locator("[data-filter='running']").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await opacityOf(resumedCounter), "1", "new work restores full opacity");
+    // Exercise the actual right-click menu in the isolated ordinary-page panel.
+    const reminderPanel = resumedFrame.locator(root + " .panel");
+    const reminderGroup = reminderPanel.locator(".group-head").filter({ hasText: "数据质量" });
+    if (await reminderGroup.getAttribute("aria-expanded") === "false") await reminderGroup.click();
+    const reminderRow = reminderPanel.locator("[data-cid='11']");
+    await reminderRow.click({ button: "right" });
+    await reminderPanel.locator("[data-action='important']").click();
+    await waitState(s => s?.tasks["11"]?.important === true, "important preference saved");
+    await reminderPanel.locator(".row.important [data-cid='11']").waitFor();
+    await reminderRow.click({ button: "right" });
+    await reminderPanel.locator("[data-action='deadline-10']").click();
+    await waitState(s => s?.tasks["11"]?.deadlineAt > Date.now(), "deadline configured in actual menu");
     const thirdStamp = fixture.releaseReply(1_400);
     const thirdAt = Date.now();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + thirdStamp &&
@@ -619,8 +631,18 @@ async function trial() {
     assert.ok(latency <= 8_000, "global reply latency: " + latency);
     assert.equal(fixture.requests.filter(r => r.from.includes("/workbench")).length, 0);
     console.log("Cross-site background reply and isolated toast passed, latency ms:", latency);
-    // Clicking the global toast must land on the correct current version.
-    await toastFrame.locator(root + " .toast").filter({ hasText: task.name }).click();
+    await toastFrame.locator(root + " .toast.important").filter({ hasText: task.name }).waitFor();
+    await waitState(s => s?.tasks["11"]?.pending && !s.tasks["11"].deadlineAt,
+      "successful reply satisfies the configured deadline");
+    await new Promise(resolve => setTimeout(resolve, 16_000));
+    assert.equal(await toastFrame.locator(root + " .toast.important").filter({ hasText: task.name }).count(), 1);
+    // Hidden ordinary pages tear down their isolated frames. A different
+    // authorized page reconstructs the same pending revision from storage.
+    await external.bringToFront();
+    const persistentFrame = await waitFrame(external, "toast");
+    await persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name }).waitFor({ timeout: 8_000 });
+    await persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name }).click();
+    console.log("Important right-click mark, local deadline satisfaction, 15-second persistence and tab-switch restoration passed");
     await waitState(s => s?.tasks["11"]?.pending === false, "global toast acknowledged");
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), existing);
@@ -638,6 +660,10 @@ async function trial() {
     const yellow = continuityPanel.locator(".horizontal [data-filter='attention']");
     const red = continuityPanel.locator(".horizontal [data-filter='stuck']");
     const continuityGroup = continuityPanel.locator(".group-head").filter({ hasText: "数据质量" });
+    if (await continuityGroup.getAttribute("aria-expanded") === "false") await continuityGroup.click();
+    await continuityPanel.locator("[data-cid='11']").click({ button: "right" });
+    await continuityPanel.locator("[data-action='important']").click();
+    await waitState(s => s?.tasks["11"]?.important === false, "important flag canceled from native page");
     async function nudgePrimary() {
       const lead = await currentLeader();
       assert.ok(lead?.tabId);
@@ -741,14 +767,20 @@ async function trial() {
     const successor = await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + successorStamp &&
       s.tasks["11"].pending && !s.tasks["11"].queueError,
       "successor reply B recovered without transferring A read");
-    assert.notEqual(successor.tasks["11"].readRevision,
-      "11/515/" + successorStamp + "/message.m" + successorStamp);
+    // The message may be observed before the list watermark catches up.
+    // Freeze the actual independently verified version, not the fixture's
+    // eventual list timestamp; still require exact B and never A.
+    const successorRevision = ["11", "515", successor.tasks["11"].replyUpdate || successor.tasks["11"].update,
+      successor.tasks["11"].replyKey].join("/");
+    assert.ok(successorRevision.endsWith("/message.m" + successorStamp));
+    assert.equal(successor.tasks["11"].replyVerifiedRevision, successorRevision);
+    assert.notEqual(successor.tasks["11"].readRevision, successorRevision);
     assert.equal(successor.tasks["11"].notified, "message.m" + successorStamp,
       "successor reply must be recorded as its own notification");
     await other.mouse.move(420, 420);
     await other.mouse.wheel(0, 900);
     await waitState(s => s?.tasks["11"]?.pending === false &&
-      s.tasks["11"].readRevision === "11/515/" + successorStamp + "/message.m" + successorStamp,
+      s.tasks["11"].readRevision === successorRevision,
       "a fresh page interaction after B may acknowledge B");
     await created.bringToFront();
 
@@ -777,13 +809,20 @@ async function trial() {
     await waitState(s => s?.tasks["11"]?.pending === false, "red reply acknowledged after access recovery");
 
     await created.bringToFront();
-    // The selected red filter has no match. Manually opening a quiet group
-    // must not leak nonmatching historical/seen rows into filter results.
+    // User-intent parity: automatic zero-match groups remain collapsed;
+    // explicit expansion reveals all rows, dimming only nonmatches.
     await red.filter({ hasText: /^0$/ }).waitFor();
-    if (await continuityGroup.getAttribute("aria-expanded") === "false") await continuityGroup.click();
+    if (await continuityGroup.getAttribute("aria-expanded") === "true") await continuityGroup.click();
     assert.equal(await continuityPanel.locator(".task-open").count(), 0);
+    await continuityGroup.click();
+    await continuityPanel.locator(".row.off-filter [data-cid='11']").waitFor();
+    const revealed = await continuityPanel.locator(".task-open").count();
+    assert.ok(revealed >= 1);
+    assert.equal(await continuityPanel.locator(".row.off-filter").count(), revealed);
+    assert.equal((await continuityGroup.locator(".group-count").textContent()).trim(), "0/" + revealed + " 个会话");
     await red.click(); // restore all-rows view for the remaining original checks
-    console.log("Real red row jump defers exact read through 503, clears on recovery, and keeps zero-match filter exact");
+    assert.equal(await continuityPanel.locator(".row.off-filter").count(), 0);
+    console.log("Real red row jump preserves exact reads and manual zero-match expansion reveals all rows");
 
     // Preserve the original logout test with an independent unread reply.
     await created.bringToFront();
@@ -975,7 +1014,56 @@ async function trial() {
   }
 }
 
-trial().catch(error => {
+// Independent disposable browser: the cleanup test is allowed to close
+// synthetic conversation tabs, without interfering with the main suite.
+async function trialCleanup() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "taskpulse-cleanup-"));
+  const fixture = await startFixture();
+  let context;
+  try {
+    const extension = await installFixtureCopy(dir, fixture.origin);
+    const app = fixture.origin + "/ai/data-agent";
+    context = await chromium.launchPersistentContext(path.join(dir, "profile"), {
+      channel: "chromium", headless: true, viewport: { width: 1400, height: 880 },
+      ignoreDefaultArgs: ["--disable-extensions"],
+      args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension, "--no-proxy-server"]
+    });
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker", {timeout:10_000});
+    const home = context.pages()[0];
+    await home.goto(app + "?demo=cleanup");
+    const state = () => worker.evaluate(async key => (await chrome.storage.local.get(key))[key], stateKey);
+    const target = await context.newPage();
+    await target.goto(app + "?agentId=515&conversationId=12&openHistory=true");
+    await home.bringToFront();
+    for (let i = 0; i < 80 && !(await state())?.tasks["12"]?.messageObservedAt; i++)
+      await new Promise(r => setTimeout(r, 125));
+    assert.ok((await state())?.tasks["12"]?.messageObservedAt);
+    const compact = home.locator(root + " .compact");
+    await compact.hover();
+    const panel = home.locator(root + " .panel");
+    await panel.waitFor({state:"visible"});
+    await panel.locator(".pin").click();
+    const group = panel.locator(".group-head").filter({hasText:"数据质量"});
+    if (await group.getAttribute("aria-expanded") === "false") await group.click();
+    await panel.locator("[data-cid='12']").click({button:"right"});
+    const close = panel.locator("[data-action='close-idle']");
+    await close.filter({hasText:"（1）"}).waitFor({timeout:8_000});
+    await close.click();
+    assert.equal(await close.textContent(), "确认关闭 1 个标签页");
+    const closed = target.waitForEvent("close", {timeout:8_000});
+    await close.click();
+    await closed;
+    assert.equal(home.isClosed(), false);
+    assert.equal(context.pages().length, 1);
+    console.log("Actual right-click cleanup preview, confirmation and protected collector passed");
+  } finally {
+    await context?.close();
+    await new Promise(resolve => fixture.server.close(resolve));
+    await fs.rm(dir, {recursive:true,force:true});
+  }
+}
+
+trial().then(trialCleanup).catch(error => {
   console.error(error);
   process.exitCode = 1;
 });
