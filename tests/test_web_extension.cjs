@@ -2851,3 +2851,72 @@ test("desktop parity: visiting a running stuck alert permits a later foreground 
   assert.equal(currentTask(app).pending, false);
   assert.equal(app.notices.size, 0);
 });
+
+
+test("toast close hides only that important reply, persists across restart and allows a new reply", async () => {
+  const app = worker();
+  await app.deliver(report(now, row(), { message: message(old, now, "history") }));
+  await taskPreference(app, "tp.important", { enabled: true });
+  await app.deliver(replyReport(now + 5_000, now + 1_000, "A"));
+  const a = exactRevision(app), before = structuredClone(currentTask(app));
+  assert.equal(stickyNotices(app).length, 1);
+  assert.equal((await app.send({kind:"tp.toast.close",id,key:a})).ok,true);
+  assert.equal(currentTask(app).closedToastRevision,a);
+  assert.equal(currentTask(app).pending,true);
+  assert.equal(currentTask(app).acked,before.acked);
+  assert.equal(currentTask(app).readRevision,before.readRevision);
+  assert.equal(currentTask(app).important,true);
+  assert.equal(rules.isDismissed(currentTask(app)),false);
+  assert.equal(stickyNotices(app).length,0);
+  assert.equal(app.notices.size,1,"system notification remains independent");
+  const restored = worker({local:app.local.data,session:app.session.data,notices:[...app.notices]});
+  await restored.deliver(replyReport(now+10_000,now+1_000,"A"));
+  assert.equal(stickyNotices(restored).length,0);
+  assert.equal(currentTask(restored).pending,true);
+  await restored.deliver(replyReport(now+15_000,now+14_000,"B"));
+  const b = exactRevision(restored);
+  assert.notEqual(a,b);
+  assert.equal(stickyNotices(restored)[0].revision,b);
+  assert.equal((await restored.send({kind:"tp.toast.close",id,key:a})).ok,false);
+  assert.equal(stickyNotices(restored)[0].revision,b);
+  assert.equal(currentTask(restored).pending,true);
+});
+
+test("toast close is authorized on isolated ordinary-page frames and suppresses replay of ordinary toasts", async () => {
+  const app = worker();
+  app.local.data[ui.keys.enabled] = true;
+  app.chrome.permissions = { contains: async () => true };
+  const ordinary = {id:9,windowId:1,active:true,status:"complete",url:"https://example.com/work"};
+  app.tabs[0].active=false; app.tabs.push(ordinary);
+  app.chrome.tabs.sendMessage=async (tabId, packet)=>tabId===9?{ok:true}:null;
+  const sender={id:"unit",tab:ordinary,frameId:0,url:ordinary.url};
+  const frame={id:"unit",tab:ordinary,frameId:4,url:"surface.html"};
+  const {token}=await app.send({kind:"tp.surface.register"},sender);
+  await app.deliver(report(now,row()));
+  await app.deliver(replyReport(now+5_000,now+1_000,"A"));
+  const key=exactRevision(app);
+  assert.equal((await app.send({kind:"tp.surface.toasts",token},frame)).tasks.length,1);
+  assert.equal((await app.send({kind:"tp.toast.close",id,key,token:"bad"},frame)).ok,false);
+  assert.equal((await app.send({kind:"tp.toast.close",id,key,token},frame)).ok,true);
+  assert.equal((await app.send({kind:"tp.surface.toasts",token},frame)).tasks.length,0);
+  assert.equal(currentTask(app).pending,true);
+  assert.equal(app.tabs.find(t=>t.active).id,9);
+});
+
+test("toast close hides only the exact deadline event and leaves its next reminder eligible", async () => {
+  const app=worker();
+  await app.deliver(report(now,row(),{busy:true}));
+  await taskPreference(app,"tp.deadline",{minutes:10});
+  const deadline=currentTask(app).deadlineAt;
+  await app.deliver(report(now+601_000,row(),{busy:true}));
+  const event=Object.values(app.local.data[web.keys.state].taskAlerts).find(e=>e.kind==="deadline");
+  assert.ok(event);
+  assert.equal((await app.send({kind:"tp.toast.close",id,key:event.eventKey,alertKey:event.key})).ok,true);
+  assert.equal(rules.toastClosed(app.local.data[web.keys.state],id,event.eventKey,event.key),true);
+  assert.equal(currentTask(app).deadlineAt,deadline);
+  await app.deliver(report(now+601_000+30*60_000,row(),{busy:true}));
+  const next=app.local.data[web.keys.state].taskAlerts[event.key];
+  assert.notEqual(next.eventKey,event.eventKey);
+  assert.equal(rules.toastClosed(app.local.data[web.keys.state],id,next.eventKey,next.key),false);
+  assert.equal((await app.send({kind:"tp.toast.close",id,key:event.eventKey,alertKey:event.key})).ok,false);
+});

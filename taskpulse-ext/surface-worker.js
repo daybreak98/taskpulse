@@ -92,11 +92,13 @@
         const task = state.tasks[revision.split("/")[0]];
         if (task?.pending && rules.taskFresh(state, task, Date.now()) &&
             rules.canAcknowledge(task) && !rules.isDismissed(task) &&
-            rules.recentNoticeActivity(task, Date.now()) && rules.revision(task) === revision)
+            rules.recentNoticeActivity(task, Date.now()) && rules.revision(task) === revision &&
+            !rules.toastClosed(state, task.id, revision))
           tasks.push({ id: task.id, name: task.name, revision, failed: task.failed });
       }
       const events = Object.values(state.taskAlerts || {}).filter(event =>
-        (notice.eventKeys || []).includes(event.eventKey) && now - event.at < 15_000 && rules.localAlertAccessible(state, event));
+        (notice.eventKeys || []).includes(event.eventKey) && now - event.at < 15_000 &&
+        rules.localAlertAccessible(state, event) && !rules.toastClosed(state, event.id, event.eventKey, event.key));
       return { ok: true, tasks, events, remaining: Math.max(0, 15_000 - (now - (notice.at || 0))) };
     }
     async function probeHost(tabId) {

@@ -75,6 +75,7 @@
   const counters = [...root.querySelectorAll(".capsule")];
   const choices = new Map();
   const toasts = [];
+  const locallyClosedToasts = new Set();
   const textMeasure = document.createElement("canvas").getContext("2d");
   let state = rules.blank();
   let groups = [];
@@ -678,20 +679,44 @@
     layoutToasts();
   }
 
-  function showToast(task, duration = 15_000) {
+  function closeToast(task, key) {
+    // Start the durable update before tearing down the last toast iframe.
+    // The local suppression prevents the sticky renderer immediately
+    // re-creating the toast while the storage broadcast is in flight.
+    locallyClosedToasts.add(key);
+    while (locallyClosedToasts.size > 128) locallyClosedToasts.delete(locallyClosedToasts.values().next().value);
+    void request("tp.toast.close", { id: task.id, key, alertKey: task.alertKey }).catch(() => {});
+    removeToast(key);
+    reconcileSticky();
+  }
+
+  function showToast(task, duration = 15_000, snapshot = state) {
     const key = task?.eventKey || task?.revision;
-    if (!web.id(task?.id) || !task.revision || !key || toasts.some(item => item.key === key)) return;
+    if (!web.id(task?.id) || !task.revision || !key || locallyClosedToasts.has(key) ||
+        rules.toastClosed(snapshot, task.id, key, task.alertKey) ||
+        rules.toastClosed(state, task.id, key, task.alertKey) ||
+        toasts.some(item => item.key === key)) return;
     const important = task.important === true;
     if (!important && toasts.length >= 3 && toasts.every(t => t.important)) return;
     const title = oneLine(task.name);
     const toastTitle = task.title || "Agent 回话了";
-    const button = element("button", "toast" + (task.failed ? " stuck" : "") + (important ? " important" : ""));
-    button.type = "button";
-    button.title = title;
-    button.setAttribute("aria-label", toastTitle + " · " + title);
+    const button = element("div", "toast" + (task.failed ? " stuck" : "") + (important ? " important" : ""));
+    const open = element("button", "toast-open");
+    open.type = "button";
+    open.title = title;
+    open.setAttribute("aria-label", toastTitle + " · " + title);
     const body = element("span", "toast-body", title);
-    button.append(element("span", "toast-title", toastTitle), body);
-    button.addEventListener("click", async () => {
+    open.append(element("span", "toast-title", toastTitle), body);
+    const close = element("button", "toast-close", "×");
+    close.type = "button";
+    close.title = "关闭提醒（保留未读）";
+    close.setAttribute("aria-label", "关闭提醒 · " + title);
+    close.addEventListener("click", event => {
+      event.stopPropagation();
+      if (event.isTrusted) closeToast(task, key);
+    });
+    button.append(open, close);
+    open.addEventListener("click", async () => {
       const result = await command("tp.open", task, { intent: task.eventKey ? "row" : "notice" });
       // Important replies are removed by durable acknowledgment, not by
       // a click response alone. A failed or deferred jump remains retryable.
@@ -715,7 +740,8 @@
 
   function reconcileSticky() {
     if (!styled || side || document.hidden) return;
-    const selected = rules.importantNotices(state).slice(0, 3);
+    const selected = rules.importantNotices(state)
+      .filter(task => !locallyClosedToasts.has(task.revision)).slice(0, 3);
     if (frame && !toastOnly) {
       // The ordinary host receives a boolean only, never names or IDs.
       const signature = selected.map(t => t.revision).join("\n");
@@ -737,10 +763,11 @@
   }
 
   function eventToast(event, saved, duration) {
-    if (!rules.localAlertAccessible(saved, event) || saved.taskAlerts?.[event.key]?.eventKey !== event.eventKey) return;
+    if (!rules.localAlertAccessible(saved, event) || saved.taskAlerts?.[event.key]?.eventKey !== event.eventKey ||
+        rules.toastClosed(saved, event.id, event.eventKey, event.key)) return;
     const task = saved.tasks[event.id];
     showToast({ id: task.id, name: task.name, revision: event.revision, eventKey: event.eventKey,
-      alertKey: event.key, title: event.title, failed: true }, duration);
+      alertKey: event.key, title: event.title, failed: true }, duration, saved);
   }
 
   const toastSeen = new Set();
@@ -784,7 +811,9 @@
       state = changes[web.keys.state].newValue ?? rules.blank();
       for (const toast of [...toasts]) {
         const task = state.tasks[toast.id];
-        if (toast.alertKey) {
+        if (rules.toastClosed(state, toast.id, toast.key, toast.alertKey)) {
+          removeToast(toast.key);
+        } else if (toast.alertKey) {
           const event = state.taskAlerts?.[toast.alertKey];
           if (!event || event.eventKey !== toast.key || !rules.localAlertAccessible(state, event)) removeToast(toast.key);
         } else if (!toast.important && (!task?.pending || !rules.taskAccessible(state, task) || rules.isDismissed(task) ||
@@ -853,7 +882,7 @@
           const current = saved.tasks[task.id];
           if (current?.pending && rules.taskFresh(saved, current, Date.now()) && rules.canAcknowledge(current) &&
               !rules.isDismissed(current) && rules.recentNoticeActivity(current, Date.now()) &&
-              rules.revision(current) === task.revision) showToast(task);
+              rules.revision(current) === task.revision) showToast(task, 15_000, saved);
         }
         reply({ ok: true });
       }).catch(() => reply({ ok: false }));
