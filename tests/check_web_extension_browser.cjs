@@ -386,6 +386,16 @@ async function trial() {
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), home);
 
+    const readState = () => worker.evaluate(async key => (await chrome.storage.local.get(key))[key], stateKey);
+    async function waitState(predicate, label) {
+      let state;
+      for (let i = 0; i < 176; i++) {
+        state = await readState();
+        if (predicate(state)) return state;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      assert.fail(label + ": " + JSON.stringify(state));
+    }
     const firstRelease = fixture.releaseReply(900);
     const attention = horizontal.locator("[data-filter='attention']");
     await attention.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
@@ -411,6 +421,22 @@ async function trial() {
       notices = await notifications();
     }
     assert.equal(notices.length, 1);
+    const close = toast.locator(".toast-close");
+    const closeBounds = await close.boundingBox();
+    assert.ok(closeBounds.width >= 40 && closeBounds.height >= 40);
+    const closedRevision = saved.tasks["11"].replyVerifiedRevision;
+    await close.click();
+    await toast.waitFor({ state: "hidden" });
+    await waitState(s => s?.tasks["11"]?.closedToastRevision === closedRevision &&
+      s.tasks["11"].pending, "native toast close retains unread");
+    assert.equal(await worker.evaluate(async () =>
+      (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.url), home);
+    assert.equal((await notifications()).length,1);
+    const reopenStamp = fixture.releaseReply();
+    await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + reopenStamp &&
+      s.tasks["11"].pending, "next reply after closing toast");
+    await toast.waitFor();
+    console.log("Native toast close is large, does not navigate or mark read, and allows the next reply");
 
     await toast.click();
     await attention.filter({ hasText: /^0$/ }).waitFor({ timeout: 8_000 });
@@ -474,16 +500,6 @@ async function trial() {
 
     // Exercise the actual installed content scripts and service worker
     // against a synthetic account change, without a real DataAgent login.
-    const readState = () => worker.evaluate(async key => (await chrome.storage.local.get(key))[key], stateKey);
-    async function waitState(predicate, label) {
-      let state;
-      for (let i = 0; i < 176; i++) {
-        state = await readState();
-        if (predicate(state)) return state;
-        await new Promise(resolve => setTimeout(resolve, 250));
-      }
-      assert.fail(label + ": " + JSON.stringify(state));
-    }
     // Native Chrome groups are read from tabGroups, not inferred from names.
     const nativeGroup = await worker.evaluate(async targetUrl => {
       const tab = (await chrome.tabs.query({})).find(t => t.url === targetUrl);
@@ -641,7 +657,36 @@ async function trial() {
     await external.bringToFront();
     const persistentFrame = await waitFrame(external, "toast");
     await persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name }).waitFor({ timeout: 8_000 });
-    await persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name }).click();
+    const persistentToast = persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name });
+    const persistentClose = persistentToast.locator(".toast-close");
+    const hit = await persistentClose.boundingBox();
+    assert.ok(hit.width >= 40 && hit.height >= 40);
+    const priorImportant = (await readState()).tasks["11"];
+    await persistentClose.click();
+    await waitState(s => s?.tasks["11"]?.closedToastRevision === priorImportant.importantNoticeRevision &&
+      s.tasks["11"].pending && s.tasks["11"].important, "important close retains unread and importance");
+    for (let i=0;i<50 && external.frames().some(f=>f.url().includes("surface.html#toast/"));i++)
+      await new Promise(r=>setTimeout(r,100));
+    assert.ok(!external.frames().some(f=>f.url().includes("surface.html#toast/")), "empty toast iframe still intercepts clicks");
+    // A real page button at the former popup position must be clickable.
+    await external.evaluate(({x,y})=>{
+      const probe=document.createElement("button"); probe.id="toast-underlay"; probe.textContent="原网页";
+      Object.assign(probe.style,{position:"fixed",left:x+"px",top:y+"px",width:"40px",height:"40px",zIndex:"1000"});
+      probe.onclick=()=>{probe.textContent="clicked";}; document.body.append(probe);
+    },hit);
+    await external.locator("#toast-underlay").click();
+    assert.equal(await external.locator("#toast-underlay").textContent(),"clicked");
+    await external2.bringToFront();
+    await waitFrame(external2,"panel");
+    await new Promise(r=>setTimeout(r,300));
+    assert.ok(!external2.frames().some(f=>f.url().includes("surface.html#toast/")), "closed important toast returned after tab switch");
+    const nextImportant=fixture.releaseReply();
+    await nudgePrimary();
+    await waitState(s=>s?.tasks["11"]?.replyKey==="message.m"+nextImportant && s.tasks["11"].pending,
+      "next important reply is not suppressed");
+    const nextFrame=await waitFrame(external2,"toast");
+    await nextFrame.locator(root+" .toast.important").filter({hasText:task.name}).click();
+    console.log("Important close unblocks the underlying webpage, persists across tabs, and leaves the next reply clickable");
     console.log("Important right-click mark, local deadline satisfaction, 15-second persistence and tab-switch restoration passed");
     await waitState(s => s?.tasks["11"]?.pending === false, "global toast acknowledged");
     assert.equal(await worker.evaluate(async () =>

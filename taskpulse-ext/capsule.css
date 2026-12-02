@@ -130,7 +130,14 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .toast[data-dismissing] { opacity: 0; transform: scale(.92); pointer-events: none; }
 .toast:active { box-shadow: inset 0 0 0 64px rgb(168 204 223 / .10); }
 .toast::before { content: ""; position: absolute; width: 3px; top: 12px; bottom: 12px; left: 9px; border-radius: 1.5px; background: var(--accent); }
-.toast-title, .toast-body { position: absolute; left: 20px; right: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast-title, .toast-body { position: absolute; left: 20px; right: 50px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast-open { position: absolute; inset: 0; width: 100%; text-align: left; }
+.toast-close { position: absolute; z-index: 3; right: 4px; bottom: 4px; width: 40px; height: 40px;
+  display: grid; place-items: center; border-radius: 8px; font-size: 24px; font-weight: 600;
+  line-height: 1; color: var(--ink); background: rgb(9 31 44 / .20); }
+.toast-close:hover, .toast-close:focus-visible { background: rgb(9 31 44 / .48); }
+.toast-close:active { background: rgb(9 31 44 / .65); }
+.toast[data-dismissing] .toast-open, .toast[data-dismissing] .toast-close { pointer-events: none; }
 .toast-title { top: 13px; color: var(--accent); font-size: 11px; font-weight: 600; }
 .toast-body { top: 31px; color: var(--ink); font-size: 12.5px; font-weight: 500; }
 @keyframes toast-in { from { opacity: 0; } }

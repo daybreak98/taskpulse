@@ -926,12 +926,35 @@ async function executeClose(msg, sender) {
   return { ok: true, count };
 }
 
+async function closeWebToast(msg) {
+  if (!web.id(msg.id) || typeof msg.key !== "string" || !msg.key || msg.key.length > 4096) return { ok: false };
+  const state = await getState(), task = state.tasks[msg.id];
+  if (!rules.taskAccessible(state, task)) return { ok: false };
+  if (msg.alertKey) {
+    if (typeof msg.alertKey !== "string" || msg.alertKey.length > 4096) return { ok: false };
+    const event = state.taskAlerts?.[msg.alertKey];
+    if (event?.id !== msg.id || event.eventKey !== msg.key ||
+        !rules.localAlertAccessible(state, event)) return { ok: false };
+    if (event.closedToastKey === msg.key) return { ok: true };
+    event.closedToastKey = msg.key;
+  } else {
+    if (!task.pending || rules.revision(task) !== msg.key) return { ok: false };
+    if (task.closedToastRevision === msg.key) return { ok: true };
+    task.closedToastRevision = msg.key;
+  }
+  // Do not acknowledge, dismiss a task, change its importance, or touch
+  // system notifications. Keep the exact local suppression across restarts.
+  await saveState(state);
+  return { ok: true };
+}
+
 function taskMenuAction(msg, sender) {
+  if (msg.kind === "tp.toast.close") return serialize(() => closeWebToast(msg));
   if (msg.kind === "tp.close.preview") return serialize(() => previewClose(sender));
   if (msg.kind === "tp.close.execute") return serialize(() => executeClose(msg, sender));
   return serialize(() => configureTask(msg));
 }
-const taskMenuKinds = ["tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute"];
+const taskMenuKinds = ["tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute", "tp.toast.close"];
 
 async function userVisit(id, sender, visitAt) {
   await jumpReady;

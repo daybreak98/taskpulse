@@ -97,12 +97,23 @@
       task.replyKey !== task.importantAfterKey && !isDismissed(task));
   }
 
+  // Closing a webpage toast is presentation-only. Match the exact reply
+  // or local event, never the conversation's subsequent reply.
+  function toastClosed(state, id, key, alertKey) {
+    if (!key) return false;
+    if (alertKey) {
+      const event = state.taskAlerts?.[alertKey];
+      return event?.id === id && event.eventKey === key && event.closedToastKey === key;
+    }
+    return state.tasks[id]?.closedToastRevision === key;
+  }
+
   function importantNotices(state) {
     if (state.sourceUnavailable || state.authBlocked || authError(state.error)) return [];
     return Object.values(state.tasks).filter(task =>
       armedImportant(task) && taskAccessible(state, task) && task.listedAt === state.listAt &&
       !task.listUncertain && task.importantNoticeRevision === revision(task) &&
-      task.replyVerifiedAt > 0 && task.replyVerifiedRevision === revision(task))
+      !toastClosed(state, task.id, revision(task)) && task.replyVerifiedAt > 0 && task.replyVerifiedRevision === revision(task))
       .sort((a, b) => (a.importantNoticeAt || 0) - (b.importantNoticeAt || 0) || a.id.localeCompare(b.id))
       .map(task => ({ id: task.id, name: task.name, revision: revision(task), failed: !!task.failed, important: true }));
   }
@@ -572,5 +583,5 @@
   }
 
   globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, configurable, trackedPreference, armedImportant,
-    importantNotices, closeModes, closeEligible, localAlertCandidates, localAlertValid, localAlertAccessible, stuckMs: STUCK };
+    importantNotices, toastClosed, closeModes, closeEligible, localAlertCandidates, localAlertValid, localAlertAccessible, stuckMs: STUCK };
 })();
