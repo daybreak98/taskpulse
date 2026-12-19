@@ -11,6 +11,13 @@
 
   let lease = "";
   let timer = null;
+  let lastUserInput = Date.now();
+  // 用户是否在操作浏览器，是「整个浏览器」的事实，不是某个标签页的事实：
+  // 采集页可能在后台窗口，用户在别的 DataAgent 标签里打字，它的本地输入
+  // 事件收不到。所以除了本地，还会把时间戳写到 storage.local 共享。
+  let sharedInputAt = 0;
+  // 待机静默：不再请求，但状态与计时继续按本地时钟推算
+  let paused = false;
   let request = null;
   let collecting = false;
   let conversations = [];
@@ -27,9 +34,22 @@
   const readOpened = value => new Set(Array.isArray(value) ? value.map(web.id).filter(Boolean) : []);
   // Storage changes are event-driven; no extra polling or DataAgent request.
   chrome.storage.onChanged?.addListener((changes, area) => {
-    if (area !== "local" || !changes[web.keys.opened]) return;
-    opened = readOpened(changes[web.keys.opened].newValue);
+    if (area !== "local") return;
+    if (changes[web.keys.opened]) opened = readOpened(changes[web.keys.opened].newValue);
+    if (changes[web.keys.lastInput]) {
+      // 别的 DataAgent 标签/窗口有真实操作：这里被暂停的采集要立刻恢复
+      const at = Number(changes[web.keys.lastInput].newValue) || 0;
+      if (at > sharedInputAt) {
+        const wasIdle = idleSince() >= timing.userIdle;
+        sharedInputAt = at;
+        if (wasIdle) { nextListAt = 0; void tick(); }
+      }
+    }
   });
+  chrome.storage.local.get(web.keys.lastInput).then(items => {
+    const at = Number(items?.[web.keys.lastInput]) || 0;
+    if (at > sharedInputAt) sharedInputAt = at;
+  }).catch(() => {});
   let leaseGeneration = 0;
   let cacheGeneration = -1;
   let urgent = false;
@@ -312,6 +332,7 @@
     const accepted = await chrome.runtime.sendMessage({
       kind: "tp.webstate", pageId, lease: token,
       payload: { at, listAt, error, hidden: Boolean(document.hidden),
+        paused,
         conversations: TaskPulseState.reportRows(conversations, trackedTasks, at),
         queues, queueAt, queueErrors, accessErrors,
         lastMessages: Object.fromEntries(messages),
@@ -416,6 +437,16 @@
       if (token !== lease || generation !== leaseGeneration) return;
       const stamp = Date.now();
       if (stamp < pressureUntil) return;
+      // 用户离开浏览器（默认 5 分钟无输入）：暂停逐会话采集，只留低频
+      // 列表哨兵；列表显示有变化时才补查对应会话，保证仍在跑的任务
+      // 完成后仍能在 2 分钟内被发现。
+      if (userIdle()) {
+        // 30 分钟没有在浏览器里操作：完全停止接口调用。
+        // 计时不依赖服务端 —— 插件用本地时钟从 runAt 推算，照常跳动。
+        if (!paused) { paused = true; dirty = true; }
+        return;
+      }
+      if (paused) { paused = false; dirty = true; }
       for (const [cid, until] of hints) if (until <= stamp) hints.delete(cid);
       const listInterval = fastWork(stamp) && !error ? timing.activeList : timing.list;
       const dueList = error ? nextListAt : listAt ? Math.min(nextListAt, listAt + listInterval) : nextListAt;
@@ -465,6 +496,7 @@
   function configureTimer() {
     const now = Date.now();
     const delay = now < pressureUntil ? Math.min(timing.list, Math.max(timing.idleTick, pressureUntil - now)) :
+      userIdle() ? 60_000 :
       fastWork(now) && !error ? timing.tick : timing.idleTick;
     if (timer !== null && roundTimerDelay === delay) return;
     if (timer !== null) clearInterval(timer);
@@ -482,8 +514,26 @@
     }
   }
 
+  // 用户是否还在这个浏览器前面。只有真实输入（pointer/key/wheel/touch）与
+  // 页面重新可见会续期；定时轮询本身不算活跃。
+  function markUserInput() {
+    const now = Date.now();
+    const wasIdle = idleSince() >= timing.userIdle;
+    lastUserInput = now;
+    // 广播给其它 DataAgent 页面（含正在后台做采集的那个）
+    if (now - sharedInputAt > 5_000) {
+      sharedInputAt = now;
+      void chrome.storage.local.set({ [web.keys.lastInput]: now }).catch(() => {});
+    }
+    // 刚回到浏览器：立即补一轮，不要等哨兵到期
+    if (wasIdle) { nextListAt = 0; void tick(); }
+  }
+  function idleSince() { return Date.now() - Math.max(lastUserInput, sharedInputAt); }
+  function userIdle() { return idleSince() >= timing.userIdle; }
+
   function pageActivity(event) {
     if (event && !event.isTrusted || document.hidden || !web.conversationPage(location.href)) return;
+    markUserInput();
     const stamp = Date.now();
     if (stamp - lastHintAt < 3_000 && location.href === lastUrl) return;
     lastHintAt = stamp;
@@ -520,8 +570,12 @@
       reply({ pageId });
     }
     if (msg.kind === "tp.nudge") {
-      if (msg.activity) hint(msg.cid);
-      else void tick();
+      // activity=true 表示"别处有真实用户操作"（其它标签页/窗口），
+      // 这里也要续期，否则采集页看不到输入会一直停在 paused。
+      if (msg.activity) {
+        markUserInput();
+        if (msg.cid) hint(msg.cid);
+      } else void tick();
       reply({ pageId });
     }
   });
@@ -531,6 +585,10 @@
   });
   document.addEventListener("pointerdown", pageActivity, { capture: true, passive: true });
   document.addEventListener("keydown", pageActivity, { capture: true, passive: true });
+  document.addEventListener("wheel", markUserInput, { capture: true, passive: true });
+  document.addEventListener("touchstart", markUserInput, { capture: true, passive: true });
+  document.addEventListener("mousemove", markUserInput, { capture: true, passive: true });
+  globalThis.addEventListener?.("focus", markUserInput);
   globalThis.addEventListener?.("popstate", pageActivity);
   chrome.runtime.sendMessage({ kind: "tp.ready" }).catch(() => {});
 })();

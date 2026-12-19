@@ -32,13 +32,15 @@
   const host = document.createElement("div");
   host.id = hostId;
   host.dataset.surface = native ? "native" : side ? "side" : frameMode;
+  // 便于排查「不同窗口跑着不同版本」：控制台可查 host.dataset.build
+  host.dataset.build = "2026-12-20.4";
   host.style.setProperty("--pill-long", ui.pill.long + "px");
   host.style.setProperty("--pill-short", ui.pill.short + "px");
   const root = host.attachShadow({ mode: "open" });
 
   function counter(layout) {
     return `<div class="capsule ${layout}" role="group" aria-label="任务状态">${kinds.map(kind =>
-      `<button class="number" type="button" data-filter="${kind}" aria-controls="tp-conversations"><span>–</span></button>`
+      `<button class="number" type="button" data-filter="${kind}" aria-controls="tp-conversations"><i class="number-symbol" aria-hidden="true"></i><span class="number-value">–</span></button>`
     ).join("")}</div>`;
   }
 
@@ -54,11 +56,11 @@
             <button type="button" data-mode="tab" aria-label="浏览器标签组" title="Chrome / Edge 原生标签组">TAB</button>
           </div>
           <button type="button" class="pin" aria-label="固定展开" aria-pressed="false"></button>
-          <button type="button" class="close" aria-label="收起 TaskPulse" title="收起 TaskPulse"></button>
+          <button type="button" class="close" aria-label="关闭 TaskPulse，可用扩展工具栏图标重新显示" title="关闭（工具栏图标可重新显示）"></button>
         </header>
         <p class="note" role="status" hidden></p>
         <div class="groups"></div>
-        <footer class="footer"><span>WEB</span><button type="button" class="settings" aria-label="显示设置">显示设置</button></footer>
+        <footer class="footer"><span>WEB</span><span class="footer-tools"><button type="button" class="brush" aria-label="清空当前列表（不关闭标签页）" title="清空当前列表（不关闭标签页）"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path class="brush-handle" d="M12.7 2.1l1.2 1.2-3.3 3.3-1.2-1.2z"/><path class="brush-head" d="M8.6 6.5l1.8 1.8-1.2 1.2c-1.2 1.2-2.8 1.7-4.4 2.2-.5.2-.9.5-1.3.9.2-.6.3-1.2.7-1.8 1-1.3 1.3-2.7 2.5-3.8z"/><path class="brush-bristle" d="M5.9 9.7l2 2M4.9 11.2l1.4 1.4"/></svg></button><button type="button" class="settings" aria-label="显示设置">显示设置</button></span></footer>
       </section>
     </aside>
     <div class="toast-stack" aria-live="polite" hidden></div>`;
@@ -71,6 +73,7 @@
   const note = root.querySelector(".note");
   const list = root.querySelector(".groups");
   const stack = root.querySelector(".toast-stack");
+  const brush = root.querySelector(".brush");
   const buttons = [...root.querySelectorAll("[data-filter]")];
   const counters = [...root.querySelectorAll(".capsule")];
   const choices = new Map();
@@ -83,7 +86,10 @@
   let groupViews = [];
   let filter = "";
   let lastRows = "";
-  let actionError = "", menu = null, menuSerial = 0;
+  let actionError = "", flash = "", flashTimer = null, menu = null, menuSerial = 0, totalCounts = null;
+  let symbols = ui.symbols(undefined);
+  // 用户主动关掉浮层：整页隐藏，靠工具栏图标或设置页重新唤出
+  let hiddenFlag = false, hiddenChanged = false;
   let stickyActive = null, toastLayoutPending = false;
   let expanded = side;
   let pinned = false;
@@ -106,7 +112,8 @@
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));
         if (!alive()) return;
         try {
-          const response = await fetch(chrome.runtime.getURL("capsule.css"));
+          // 样式按需取向磁盘读；不绕过 HTTP 缓存的话，改完 css 刷新页面拿到的仍是旧样式
+          const response = await fetch(chrome.runtime.getURL("capsule.css"), { cache: "no-store" });
           if (!response.ok) throw new Error("无法读取胶囊样式");
           const style = new CSSStyleSheet();
           style.replaceSync(await response.text());
@@ -166,6 +173,8 @@
 
   function explain(view) {
     if (actionError) return actionError;
+    // 采集暂停是用户预期内的静默，不是"取数失败"；计时仍按本地时钟走
+    if (state.pausedAt) return "已暂停采集（30 分钟无操作），计时仍在本地继续";
     if (!state.at) return "等待首次采样…";
     if (state.authBlocked || rules.authError(view.error)) return "请登录 DataAgent 后继续";
     if (view.error) return "取数暂时失败，显示上次快照";
@@ -205,10 +214,21 @@
     return Math.max(0, Math.floor((now - (task.update || now)) / 60_000)) + "m";
   }
 
+  function showFlash(text) {
+    flash = text;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      if (flash !== text) return;
+      flash = "";
+      flashTimer = null;
+      render();
+    }, 3_000);
+  }
+
   function setExpanded(value) {
     if (toastOnly) return;
     expanded = side || value;
-    if (!value) { actionError = ""; menu = null; }
+    if (!value) { actionError = ""; flash = ""; menu = null; }
     clearTimeout(hoverTimer);
     render();
   }
@@ -217,6 +237,24 @@
     if (pinned) savePin(false);
     setExpanded(false);
     if (focus) compact.querySelector("button").focus({ preventScroll: true });
+  }
+
+  // 「×」是关闭，不是收起：整个浮层（胶囊 + 面板）一起隐藏，
+  // 直到点扩展工具栏图标或在设置页点「重新显示胶囊」。
+  function hideOverlay() {
+    hiddenFlag = true;
+    if (pinned) savePin(false);
+    expanded = false;
+    clearTimeout(hoverTimer);
+    void chrome.storage.local.set({ [ui.keys.hidden]: true }).catch(() => {});
+    render();
+  }
+  function showOverlay() {
+    if (!hiddenFlag) return false;
+    hiddenFlag = false;
+    void chrome.storage.local.set({ [ui.keys.hidden]: false }).catch(() => {});
+    render();
+    return true;
   }
 
   function savePin(value) {
@@ -235,6 +273,35 @@
     if (kind === "tp.open" && !expanded) setExpanded(true);
     else render();
     return false;
+  }
+
+  // 一键清理：把当前列表视图里的会话全部移出（与逐行「已处理」同一套 dismiss 语义），
+  // 只动扩展状态，不关闭任何浏览器标签页；有新回复/新活动时会重新出现。
+  async function clearList() {
+    const view = rules.view(state, Date.now(), groupMode === "tab"
+      ? task => Boolean(ui.groupFor(task, groupMode, tabGroups)) : undefined);
+    const items = view.tasks.map(task => ({ id: task.id, version: rules.displayVersion(task) }));
+    if (!items.length) return;
+    brush.disabled = true;
+    const result = await request("tp.clear", { items }).catch(() => null);
+    if (!result?.ok) {
+      actionError = "清理失败，请重试";
+      render();
+      setTimeout(() => { if (actionError === "清理失败，请重试") { actionError = ""; render(); } }, 3_000);
+      return;
+    }
+    const cleared = new Set(result.ids || []);
+    if (cleared.size) {
+      const tasks = { ...state.tasks };
+      for (const item of items) {
+        const task = tasks[item.id];
+        if (!cleared.has(item.id) || !task || rules.displayVersion(task) !== item.version || rules.isDismissed(task)) continue;
+        tasks[item.id] = rules.dismiss(task, result.dismissedAt || Date.now());
+      }
+      state = { ...state, tasks };
+    }
+    showFlash(result.cleared > 0 ? "已清理 " + result.cleared + " 条会话（标签页保留）" : "列表已更新，请重试");
+    render();
   }
 
   function openTaskMenu(task) {
@@ -431,7 +498,13 @@
       for (const group of groups) content.append(groupRow(group));
     }
     if ((!groups.length || filter && !groups.some(group => group.matched.length)) && !unavailable) {
-      content.append(element("p", "empty", filter ? "没有" + names[filter] + "的会话，点开分组可看全部" : "没有正在跑的任务"));
+      // 分组视图可能遮住全量里的待处理项：这时要说清「本视图没有」而不是「没有」
+      const elsewhere = filter && totalCounts && totalCounts[filter] > 0;
+      content.append(element("p", "empty", filter
+        ? (elsewhere
+            ? "当前分组视图里没有" + names[filter] + "的会话（全量 " + totalCounts[filter] + " 条，切到 DA 查看）"
+            : "没有" + names[filter] + "的会话，点开分组可看全部")
+        : "没有正在跑的任务"));
     }
     list.replaceChildren(content);
     list.scrollTop = priorScroll;
@@ -494,7 +567,7 @@
   function render() {
     if (native && !document.hidden && web.conversationPage(location.href) && !host.isConnected)
       document.documentElement.append(host);
-    host.hidden = native && !web.conversationPage(location.href);
+    host.hidden = hiddenFlag || (native && !web.conversationPage(location.href));
     if (toastOnly) { reconcileSticky(); layoutSurface(); return; }
     if (document.hidden || host.hidden) {
       if (panelClock !== null) { clearInterval(panelClock); panelClock = null; }
@@ -504,15 +577,24 @@
     const now = Date.now();
     const view = rules.view(state, now, groupMode === "tab"
       ? task => Boolean(ui.groupFor(task, groupMode, tabGroups)) : undefined);
+    // 三个数字是「有多少事要处理」的指标，不随当前分组视图收缩：
+    // TAB 模式只列已打开标签组里的会话，但回复/通知是按全量判定的，
+    // 两套口径不一致就会出现「弹了提醒、计数还是 0」。
+    const counts = groupMode === "tab" ? rules.view(state, now).counts : view.counts;
+    totalCounts = counts;
     const warning = explain(view);
     compact.classList.toggle("alerting", Boolean(warning));
-    const allZero = !view.stale && kinds.every(kind => view.counts[kind] === 0);
+    const allZero = !view.stale && kinds.every(kind => counts[kind] === 0);
+    box.classList.toggle("symbols", symbols.enabled);
     for (const counter of counters) counter.classList.toggle("all-zero", allZero);
     for (const button of buttons) {
       const kind = button.dataset.filter;
-      const count = view.counts[kind];
+      const count = counts[kind];
       const value = view.stale ? "–" : String(count);
-      button.firstElementChild.textContent = value;
+      button.querySelector(".number-value").textContent = value;
+      const symbol = button.querySelector(".number-symbol");
+      const glyph = symbols[kind] || "";
+      if (symbol.textContent !== glyph) symbol.textContent = glyph;
       button.setAttribute("aria-pressed", String(filter === kind));
       button.setAttribute("aria-expanded", String(expanded));
       button.classList.toggle("zero", !count || view.stale);
@@ -520,6 +602,7 @@
       button.title = names[kind] + " · " + (view.stale ? "待更新" : value);
       button.setAttribute("aria-label", button.title);
     }
+    brush.disabled = !view.tasks.length;
     compact.hidden = side || expanded;
     panel.hidden = !expanded;
     for (const button of groupButtons) button.setAttribute("aria-pressed", String(button.dataset.mode === groupMode));
@@ -534,9 +617,10 @@
     }
     if (!expanded) { layoutSurface(); return; }
     const age = state.at ? now - state.at : 0;
-    const panelNote = warning || (age > 12_000 ? "数据 " + Math.round(age / 1000) + " 秒前" : "");
+    const panelNote = flash || warning || (age > 12_000 ? "数据 " + Math.round(age / 1000) + " 秒前" : "");
     note.textContent = panelNote;
     note.hidden = !panelNote;
+    note.classList.toggle("flash", Boolean(flash && !warning));
     drawRows(view.tasks, view.stale);
     updateTimes(now);
     layoutSurface();
@@ -569,8 +653,9 @@
     render();
   });
   root.querySelector(".settings").addEventListener("click", () => { void request("tp.settings").catch(() => {}); });
+  brush.addEventListener("click", () => { void clearList(); });
   pin.addEventListener("click", () => { savePin(!pinned); render(); });
-  root.querySelector(".close").addEventListener("click", event => closePanel(event.detail === 0));
+  root.querySelector(".close").addEventListener("click", event => { if (event.isTrusted || event.detail !== undefined) hideOverlay(); });
   box.addEventListener("pointerenter", event => {
     if (event.pointerType === "touch" || drag || toastOnly || side) return;
     hovered = true;
@@ -825,19 +910,22 @@
       pinned = changes[pinKey].newValue === true;
       if (pinned || !hovered) expanded = side || pinned;
     }
-    if (changes[ui.keys.position] || changes[ui.keys.grouping] || changes[ui.keys.tabGroups]) {
-      for (const key of [ui.keys.position, ui.keys.grouping, ui.keys.tabGroups]) if (changes[key]) prefsChanged.add(key);
+    if (changes[ui.keys.hidden]) { hiddenFlag = changes[ui.keys.hidden].newValue === true; hiddenChanged = true; }
+    if (changes[ui.keys.position] || changes[ui.keys.grouping] || changes[ui.keys.tabGroups] || changes[ui.keys.symbols]) {
+      for (const key of [ui.keys.position, ui.keys.grouping, ui.keys.tabGroups, ui.keys.symbols]) if (changes[key]) prefsChanged.add(key);
       if (changes[ui.keys.position] && !drag && !frame) position = changes[ui.keys.position].newValue;
       if (changes[ui.keys.grouping]) {
         groupMode = changes[ui.keys.grouping].newValue === "tab" ? "tab" : "dataagent";
         choices.clear(); lastRows = "";
       }
       if (changes[ui.keys.tabGroups]) tabGroups = changes[ui.keys.tabGroups].newValue || {};
+      if (changes[ui.keys.symbols]) symbols = ui.symbols(changes[ui.keys.symbols].newValue);
     }
     if (changes[web.keys.state] || changes[pinKey] || changes[ui.keys.position] ||
-        changes[ui.keys.grouping] || changes[ui.keys.tabGroups]) render();
+        changes[ui.keys.grouping] || changes[ui.keys.tabGroups] || changes[ui.keys.hidden] ||
+        changes[ui.keys.symbols]) render();
   });
-  chrome.storage.local.get([web.keys.state, pinKey, ui.keys.position, ui.keys.grouping, ui.keys.tabGroups]).then(items => {
+  chrome.storage.local.get([web.keys.state, pinKey, ui.keys.position, ui.keys.grouping, ui.keys.tabGroups, ui.keys.hidden, ui.keys.symbols]).then(items => {
     if (!stateChanged) state = items[web.keys.state] ?? rules.blank();
     if (!pinChanged) {
       pinned = items[pinKey] === true;
@@ -846,6 +934,8 @@
     if (!frame && !prefsChanged.has(ui.keys.position)) position = items[ui.keys.position];
     if (!prefsChanged.has(ui.keys.grouping)) groupMode = items[ui.keys.grouping] === "tab" ? "tab" : "dataagent";
     if (!prefsChanged.has(ui.keys.tabGroups)) tabGroups = items[ui.keys.tabGroups] || {};
+    if (!prefsChanged.has(ui.keys.symbols)) symbols = ui.symbols(items[ui.keys.symbols]);
+    if (!hiddenChanged) hiddenFlag = items[ui.keys.hidden] === true;
     render();
   }).catch(() => {});
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
@@ -857,8 +947,9 @@
     }
     if (native && msg?.kind === "tp.show") {
       ensureStyle();
-      if (expanded) closePanel();
-      else setExpanded(true);
+      // 之前关掉过浮层：这次点击就是重新显示 + 展开
+      showOverlay();
+      setExpanded(true);
       reply({ ok: true });
     }
     if (native && msg?.kind === "tp.local-events" && !document.hidden && web.conversationPage(location.href)) {

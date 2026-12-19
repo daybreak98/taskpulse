@@ -240,6 +240,18 @@ function updateFastWake(leader, state, hidden) {
     state.at + web.timing.sourceStale) : activityUntil;
   armFastWake();
 }
+// 采集页可能停在"30 分钟无操作"的暂停态；只要用户回到任意 DataAgent 标签
+// 或窗口，就要把它叫醒——否则它会一直以为自己被放着不管。
+async function wakeLeaderActivity(cid = "") {
+  // 先把「刚刚有人操作浏览器」写进共享时间戳：所有采集页都会看到并立即恢复，
+  // 即使 leader 换人/正在后台也不会漏。
+  await chrome.storage.local.set({ [web.keys.lastInput]: Date.now() }).catch(() => {});
+  const leader = await getLeader();
+  if (!leader) { refreshLeader(); return; }
+  if ((await getState()).pressureUntil > Date.now()) return;
+  await signal(leader.tabId, { kind: "tp.nudge", pageId: leader.pageId, activity: true, cid });
+}
+
 async function relayActivity(msg, sender) {
   const actual = await chrome.tabs.get(sender.tab.id).catch(() => null);
   if (!isReady(actual)) return { ok: false };
@@ -848,6 +860,31 @@ async function dismissTask(id, version) {
   return { ok: true, dismissedAt: now };
 }
 
+// 一键清理：按界面上每条会话的当前版本移除整份列表。
+// 与逐行清理同一套 dismiss 语义（确认过的回复会同时标记已读，未确认的只移出展示），
+// 区别只是不再给运行中/待回复的会话设防——用户明确要清空眼前列表，新回复或新活动会重新出现。
+async function dismissTasks(items) {
+  if (!Array.isArray(items) || !items.length || items.length > 400) return { ok: false };
+  const state = await getState(), now = Date.now();
+  const ids = [];
+  for (const item of items) {
+    const id = item?.id, version = item?.version;
+    if (!web.id(id) || typeof version !== "string" || version.length > 4096) continue;
+    const task = state.tasks[id];
+    if (!task || rules.displayVersion(task) !== version || rules.isDismissed(task) ||
+        !rules.taskAccessible(state, task) || task.listedAt !== state.listAt ||
+        !rules.preferenceVisible(task, now)) continue;
+    const confirmed = freshTask(state, task, now) && rules.canAcknowledge(task);
+    state.tasks[id] = rules.dismiss(confirmed ? rules.acknowledge(task) : task, now);
+    ids.push(id);
+  }
+  if (!ids.length) return { ok: true, cleared: 0, ids, dismissedAt: now };
+  pruneOutbox(state);
+  await saveState(state);
+  await syncNotices(state);
+  return { ok: true, cleared: ids.length, ids, dismissedAt: now };
+}
+
 async function configureTask(msg) {
   if (!web.id(msg.id) || typeof msg.version !== "string" || msg.version.length > 4096) return { ok: false };
   const state = await getState(), task = state.tasks[msg.id];
@@ -990,12 +1027,13 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   else if (surfaces.candidate(sender)) {
     if (msg.kind === "tp.surface.attach") reply = surfaces.attach(sender, msg.token);
     else if (msg.kind === "tp.surface.toasts") reply = surfaces.toastData(sender, msg.token);
-    else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings", ...taskMenuKinds].includes(msg.kind)) {
+    else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings", "tp.clear", ...taskMenuKinds].includes(msg.kind)) {
       reply = surfaces.validate(sender, msg.token).then(allowed => {
         if (!allowed) return { ok: false, surfaceInvalid: true };
         if (msg.kind === "tp.open") return openTask(msg.id, msg.revision, false, msg.intent);
         if (msg.kind === "tp.check") return serialize(() => markChecked(msg.id, msg.revision, msg.checked));
         if (msg.kind === "tp.dismiss") return serialize(() => dismissTask(msg.id, msg.version));
+        if (msg.kind === "tp.clear") return serialize(() => dismissTasks(msg.items));
         if (taskMenuKinds.includes(msg.kind)) return taskMenuAction(msg, sender);
         return chrome.runtime.openOptionsPage().then(() => ({ ok: true }));
       });
@@ -1019,6 +1057,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.kind === "tp.open") reply = openTask(msg.id, msg.revision, false, msg.intent);
   if (msg.kind === "tp.check") reply = serialize(() => markChecked(msg.id, msg.revision, msg.checked));
   if (msg.kind === "tp.dismiss") reply = serialize(() => dismissTask(msg.id, msg.version));
+  if (msg.kind === "tp.clear") reply = serialize(() => dismissTasks(msg.items));
   if (taskMenuKinds.includes(msg.kind)) reply = (async () => {
     const actual = await chrome.tabs.get(sender.tab.id).catch(() => null);
     if (!isReady(actual) || sender.url && actual.url !== sender.url) return { ok: false };
@@ -1132,6 +1171,11 @@ chrome.tabs.onRemoved.addListener(id => {
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   focusEpoch++;
   surfaces.activate(tabId);
+  // 切回 DataAgent 标签 = 用户在用它
+  void (async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (isReady(tab)) await wakeLeaderActivity(web.conversationId(tab.url));
+  })().catch(info);
   void (async () => {
     await jumpReady;
     const activeGuard = jumpTabs.get(tabId);
@@ -1151,6 +1195,10 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 });
 chrome.windows.onFocusChanged.addListener(windowId => {
   focusEpoch++;
+  if (windowId >= 0) void (async () => {
+    const tabs = await chrome.tabs.query({ windowId, url: web.match }).catch(() => []);
+    if (tabs.some(isReady)) await wakeLeaderActivity("");
+  })().catch(info);
   const duringJump = opening.size > 0;
   void (async () => {
     await jumpReady;

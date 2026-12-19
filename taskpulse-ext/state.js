@@ -426,6 +426,8 @@
     if (!at || at > now + 5_000 || at <= previous.at) return { state: previous, replies: [] };
 
     const state = { ...previous, at, tasks: { ...previous.tasks } };
+    // 采集被用户离开暂停：保留状态与计时，不把旧数据当成"取数失败"
+    state.pausedAt = report.paused ? (previous.pausedAt || at) : 0;
     const listAt = time(report.listAt);
     const reportError = text(report.error, 150);
     if (!listAt || listAt > at || listAt < previous.listAt || !Array.isArray(report.conversations)) {
@@ -546,16 +548,18 @@
   }
 
   function view(state, now, include = () => true) {
-    const offline = !state.at || now - state.at > timing.sourceStale;
+    // 用户离开导致采集暂停：数据没变、也没出错，不应显示成过期/失败
+    const paused = Boolean(state.pausedAt);
+    const offline = !paused && (!state.at || now - state.at > timing.sourceStale);
     const error = state.error || "";
-    const stale = offline || !!error || !!state.sourceUnavailable || !!state.authBlocked ||
-      !state.listAt || now - state.listAt > timing.sourceStale;
+    const stale = !paused && (offline || !!error || !!state.sourceUnavailable || !!state.authBlocked ||
+      !state.listAt || now - state.listAt > timing.sourceStale);
     const counts = { running: 0, attention: 0, stuck: 0 };
     const tasks = [];
     for (const task of Object.values(state.tasks)) {
       if (task.listedAt !== state.listAt || !taskAccessible(state, task) ||
           !preferenceVisible(task, now) || isDismissed(task) || !include(task)) continue;
-      const uncertain = !taskFresh(state, task, now) || task.messageUncertain;
+      const uncertain = task.messageUncertain || (!paused && !taskFresh(state, task, now));
       // Keep DS's confirmed-unread presentation, but use confirmation
       // evidence rather than server creation time after a recovery fence.
       // Legacy snapshots use the previous conservative fallback until the
@@ -582,6 +586,6 @@
     return { counts, tasks, stale, offline, error };
   }
 
-  globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, configurable, trackedPreference, armedImportant,
+  globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, preferenceVisible, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, configurable, trackedPreference, armedImportant,
     importantNotices, toastClosed, closeModes, closeEligible, localAlertCandidates, localAlertValid, localAlertAccessible, stuckMs: STUCK };
 })();

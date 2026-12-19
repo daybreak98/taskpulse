@@ -35,7 +35,8 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
   --live-base: 65 151 204; --live-light: 125 211 255; --select-light: 165 228 255;
   --base: var(--rest-base); --light: var(--rest-light); --glow: .72;
   --selection: 0;
-  display: grid; place-items: center; position: relative; min-width: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+  position: relative; min-width: 0;
   background: linear-gradient(rgb(var(--select-light) / var(--selection)), rgb(var(--select-light) / var(--selection))),
     radial-gradient(ellipse at center, rgb(var(--light) / var(--glow)), rgb(var(--light) / 0) 93%), rgb(var(--base) / .96);
   color: #122e40; font-size: 16px; font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums;
@@ -56,7 +57,14 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
     inset 0 0 7px rgb(var(--select-light) / .40);
 }
 .number.dimmed::before { content: ""; position: absolute; inset: 0; background: rgb(12 31 43 / .23); }
-.number span { position: relative; }
+.number > * { position: relative; }
+/* 状态符号（思考中 / 待回复 / 阻塞），由「显示设置」开启与自定义 */
+.number-symbol {
+  display: none; font-style: normal; font-size: 11px; font-weight: 700; line-height: 1;
+  letter-spacing: 0; opacity: .95; pointer-events: none;
+}
+.window.symbols .number-symbol { display: block; }
+.window.symbols .number { font-size: 14px; }
 .panel, .toast {
   isolation: isolate; border: 0; border-radius: var(--radius); overflow: hidden;
   background: linear-gradient(154deg, rgb(121 185 215 / .12), transparent 36%, rgb(8 39 58 / .12)), var(--glass-tint);
@@ -85,6 +93,7 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .close::before, .close::after { left: 4px; top: 8px; width: 9px; height: 1.3px; border-radius: 1px; background: currentColor; transform: rotate(45deg); }
 .close::after { transform: rotate(-45deg); }
 .note { flex: none; height: 22px; margin: 0; padding: 4px 12px 0; color: var(--attention); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.note.flash { color: var(--done); }
 .groups { flex: 1 1 auto; min-height: 0; padding: 3px 9px 7px; overflow: auto; scrollbar-width: thin; }
 .empty { height: 26px; margin: 0; padding: 6px 3px 0; font-size: 11px; color: var(--secondary); }
 .group, .row { --accent: var(--seen); }
@@ -121,8 +130,16 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .task-check[aria-pressed="true"]::before { border-color: var(--done); }
 .task-check[aria-pressed="true"]::after { content: ""; position: absolute; width: 7px; height: 4px; left: 8px; top: 8px; border-left: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-47deg); }
 .task-check:disabled { cursor: default; opacity: .27; }
-.footer { flex: 0 0 22px; display: flex; justify-content: space-between; align-items: center; height: 22px; padding: 0 11px; color: rgb(168 204 223 / .62); font-size: 9.5px; border-top: 1px solid rgb(141 192 216 / .13); }
-.settings { font-size: 10px; color: var(--secondary); }
+.footer { flex: 0 0 25px; display: flex; justify-content: space-between; align-items: center; height: 25px; padding: 0 11px; color: rgb(168 204 223 / .62); font-size: 9.5px; border-top: 1px solid rgb(141 192 216 / .13); }
+.footer-tools { display: inline-flex; align-items: center; gap: 6px; }
+.brush { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: rgb(168 204 223 / .82); }
+.brush svg { display: block; width: 16px; height: 16px; }
+.brush-handle { fill: currentColor; }
+.brush-head { fill: currentColor; opacity: .82; }
+.brush-bristle { fill: none; stroke: rgb(29 65 86 / .92); stroke-width: 1; stroke-linecap: round; }
+.brush:hover:not(:disabled) { color: var(--ink); background: rgb(168 204 223 / .14); }
+.brush:disabled { opacity: .3; cursor: default; }
+.settings { font-size: 10.5px; color: var(--secondary); }
 .settings:hover { color: var(--ink); }
 .toast-stack { position: fixed; top: 14px; right: 14px; width: min(288px, calc(100% - 28px)); z-index: 3; pointer-events: none; }
 .toast { --accent: var(--attention); position: absolute; inset: calc(var(--index, 0) * 44px) 0 auto; height: 64px; text-align: left; pointer-events: auto; animation: toast-in .12s ease-out; transition: opacity .11s ease-out, transform .11s ease-out; }
@@ -130,13 +147,14 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .toast[data-dismissing] { opacity: 0; transform: scale(.92); pointer-events: none; }
 .toast:active { box-shadow: inset 0 0 0 64px rgb(168 204 223 / .10); }
 .toast::before { content: ""; position: absolute; width: 3px; top: 12px; bottom: 12px; left: 9px; border-radius: 1.5px; background: var(--accent); }
-.toast-title, .toast-body { position: absolute; left: 20px; right: 50px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast-title, .toast-body { position: absolute; left: 20px; right: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast-open { position: absolute; inset: 0; width: 100%; text-align: left; }
-.toast-close { position: absolute; z-index: 3; right: 4px; bottom: 4px; width: 40px; height: 40px;
-  display: grid; place-items: center; border-radius: 8px; font-size: 24px; font-weight: 600;
-  line-height: 1; color: var(--ink); background: rgb(9 31 44 / .20); }
-.toast-close:hover, .toast-close:focus-visible { background: rgb(9 31 44 / .48); }
-.toast-close:active { background: rgb(9 31 44 / .65); }
+.toast-close { position: absolute; z-index: 3; right: 5px; top: 50%; transform: translateY(calc(-50% - 1.5px));
+  width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%;
+  /* 「×」字形在自己的 em 框里偏下，补 1.5px 才是视觉居中 */
+  font-size: 19px; font-weight: 500; line-height: 1; color: rgb(238 246 251 / .8); }
+.toast-close:hover, .toast-close:focus-visible { color: #fff; background: rgb(168 204 223 / .16); }
+.toast-close:active { background: rgb(168 204 223 / .26); }
 .toast[data-dismissing] .toast-open, .toast[data-dismissing] .toast-close { pointer-events: none; }
 .toast-title { top: 13px; color: var(--accent); font-size: 11px; font-weight: 600; }
 .toast-body { top: 31px; color: var(--ink); font-size: 12.5px; font-weight: 500; }
