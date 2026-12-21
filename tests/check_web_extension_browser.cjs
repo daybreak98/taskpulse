@@ -523,6 +523,7 @@ async function trial() {
       .map(selector => options.locator(selector).inputValue())), ["▶", "Ⅱ", "■"]);
     assert.equal(await options.locator("#symbol-running").getAttribute("maxlength"), null);
     await options.locator("#symbol-running").fill("😀😀😀");
+    await options.locator("#symbol-attention").focus(); // blur commits the normalized grapheme limit to the input
     async function waitStoredSymbol(expected) {
       for (let i=0;i<40;i++) {
         const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-symbols"))["tp-web-symbols"]?.running);
