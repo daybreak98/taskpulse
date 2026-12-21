@@ -295,7 +295,7 @@ async function trial() {
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
     assert.equal(await panel.locator("[data-mode='dataagent']").getAttribute("aria-pressed"), "true");
-    assert.equal(await panel.locator(".footer span").textContent(), "WEB");
+    assert.equal(await panel.locator(".footer > span:first-child").textContent(), "WEB");
     await page.mouse.move(600, 400);
     await panel.waitFor({ state: "hidden" });
     const initial = await compact.boundingBox();
