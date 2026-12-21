@@ -151,7 +151,7 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .toast-title, .toast-body { position: absolute; left: 20px; right: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast-open { position: absolute; inset: 0; width: 100%; text-align: left; }
 .toast-close { position: absolute; z-index: 3; right: 5px; top: 50%; transform: translateY(calc(-50% - 1.5px));
-  width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%;
+  width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%;
   /* 「×」字形在自己的 em 框里偏下，补 1.5px 才是视觉居中 */
   font-size: 19px; font-weight: 500; line-height: 1; color: rgb(238 246 251 / .8); }
 .toast-close:hover, .toast-close:focus-visible { color: #fff; background: rgb(168 204 223 / .16); }
