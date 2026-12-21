@@ -536,9 +536,9 @@ async function trial() {
     assert.equal(await options.locator("#symbol-running").inputValue(),"😀😀");
     await options.locator("#symbols-reset").click();
     await waitStoredSymbol("▶");
-    for(let i=0;i<40 && await horizontal.locator(".number-symbol").first().textContent()!=="▶";i++)
+    for(let i=0;i<40 && await createdPanel.locator(".number-symbol").first().textContent()!=="▶";i++)
       await new Promise(resolve=>setTimeout(resolve,50));
-    assert.equal(await horizontal.locator(".number-symbol").first().textContent(),"▶");
+    assert.equal(await createdPanel.locator(".number-symbol").first().textContent(),"▶");
     async function waitOpenMode(expected) {
       for (let i=0;i<40;i++) {
         const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]);
