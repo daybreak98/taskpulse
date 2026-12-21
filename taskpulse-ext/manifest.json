@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TaskPulse · 网页版",
-  "version": "2.2.4",
+  "version": "2.2.5",
   "minimum_chrome_version": "120",
   "description": "在浏览器看 DataAgent 任务状态，快速回复提醒及会话跳转。",
   "permissions": [

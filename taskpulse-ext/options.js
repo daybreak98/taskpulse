@@ -7,7 +7,9 @@
   const symbolsStatus = document.getElementById("symbols-status");
   const symbolInputs = Object.fromEntries(symbolKinds.map(kind => [kind, document.getElementById("symbol-" + kind)]));
   const symbolChips = Object.fromEntries(symbolKinds.map(kind => [kind, document.getElementById("chip-" + kind)]));
-  let enabled = false, mode = "dataagent", symbols = ui.symbols(undefined), symbolTimer = 0;
+  const openModeSelect = document.getElementById("open-mode");
+  const openModeStatus = document.getElementById("open-mode-status");
+  let enabled = false, mode = "dataagent", jumpMode = ui.openModeDefaults, symbols = ui.symbols(undefined), symbolTimer = 0;
   function paintSymbols() {
     symbolsToggle.checked = symbols.enabled;
     for (const kind of symbolKinds) {
@@ -54,13 +56,28 @@
     void saveSymbols("已恢复默认符号").catch(() => {});
   });
   async function refresh() {
-    const saved = await chrome.storage.local.get([ui.keys.enabled, ui.keys.grouping, ui.keys.symbols]);
+    const saved = await chrome.storage.local.get([ui.keys.enabled, ui.keys.grouping, ui.keys.symbols, ui.keys.openMode]);
     enabled = saved[ui.keys.enabled] === true && await chrome.permissions.contains({ origins: ui.origins });
     mode = saved[ui.keys.grouping] === "tab" ? "tab" : "dataagent";
+    jumpMode = ui.openMode(saved[ui.keys.openMode]);
+    openModeSelect.value = jumpMode;
     if (!symbolTimer) { symbols = ui.symbols(saved[ui.keys.symbols]); paintSymbols(); }
     globalButton.textContent = enabled ? "关闭全网页显示并撤销授权" : "启用全网页显示";
     group.textContent = mode === "tab" ? "切换为 DataAgent 分组" : "切换为标签组";
   }
+  openModeSelect.addEventListener("change", async () => {
+    const next = ui.openMode(openModeSelect.value);
+    openModeSelect.disabled = true;
+    try {
+      await chrome.storage.local.set({ [ui.keys.openMode]: next });
+      jumpMode = next;
+      openModeStatus.textContent = next === "reuse" ?
+        "已启用：优先复用最近的 DataAgent 标签页" : "已启用：目标会话未打开时新开标签页";
+    } catch {
+      openModeSelect.value = jumpMode;
+      openModeStatus.textContent = "保存失败，请重试";
+    } finally { openModeSelect.disabled = false; }
+  });
   globalButton.addEventListener("click", async () => {
     globalButton.disabled = true;
     try {
@@ -89,7 +106,7 @@
   document.getElementById("dataagent").addEventListener("click", () => chrome.tabs.create({ url: web.page }));
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
-    if (changes[ui.keys.enabled] || changes[ui.keys.grouping]) void refresh();
+    if (changes[ui.keys.enabled] || changes[ui.keys.grouping] || changes[ui.keys.openMode]) void refresh();
     if (changes[ui.keys.symbols]) { symbols = ui.symbols(changes[ui.keys.symbols].newValue); paintSymbols(); }
   });
   paintSymbols();

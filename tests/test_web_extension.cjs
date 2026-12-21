@@ -178,6 +178,7 @@ test("路径验证和扩展权限限制在 DataAgent", () => {
 });
 
 function worker(seed = {}) {
+  let focusedWindowId = Number.isSafeInteger(seed.focusedWindowId) ? seed.focusedWindowId : 1;
   const event = () => {
     const listeners = [];
     return {
@@ -208,23 +209,42 @@ function worker(seed = {}) {
       clear: async key => notices.delete(key), getAll: async () => Object.fromEntries(notices)
     },
     windows: {
-      getLastFocused: async () => ({ id: 1, focused: true }),
-      update: async () => ({ focused: true })
+      getLastFocused: async () => ({ id: focusedWindowId, focused: true }),
+      update: async windowId => { focusedWindowId = windowId; return { id: windowId, focused: true }; }
     },
     tabs: {
       onUpdated: event(), onRemoved: event(), onActivated: event(),
       sendMessage: async () => null,
-      query: async query => query.active ? tabs.filter(tab => tab.active) : tabs,
-      get: async tabId => structuredClone(tabs.find(tab => tab.id === tabId)),
-      create: async ({ url, active = true }) => {
-        if (active) for (const tab of tabs) tab.active = false;
-        const created = { id: tabs.length + 100, windowId: 1, url, status: "complete", active };
-        tabs.push(created);
-        return created;
+      query: async query => {
+        let result = [...tabs];
+        if (query.windowId !== undefined) result = result.filter(tab => tab.windowId === query.windowId);
+        if (query.active !== undefined) result = result.filter(tab => tab.active === query.active);
+        if (query.url) {
+          const pattern = Array.isArray(query.url) ? query.url[0] : query.url;
+          result = result.filter(tab => typeof tab.url === "string" &&
+            (pattern.endsWith("*") ? tab.url.startsWith(pattern.slice(0, -1)) : tab.url === pattern));
+        }
+        return result;
       },
-      update: async tabId => {
-        for (const tab of tabs) tab.active = tab.id === tabId;
-        return structuredClone(tabs.find(tab => tab.id === tabId));
+      get: async tabId => structuredClone(tabs.find(tab => tab.id === tabId)),
+      create: async ({ url, active = true, windowId = focusedWindowId }) => {
+        if (active) for (const tab of tabs) if (tab.windowId === windowId) tab.active = false;
+        const created = { id: Math.max(100, ...tabs.map(tab => tab.id + 1)), windowId, url,
+          status: "complete", active, lastAccessed: stamp };
+        tabs.push(created);
+        return structuredClone(created);
+      },
+      update: async (tabId, properties = {}) => {
+        const tab = tabs.find(item => item.id === tabId);
+        if (!tab) throw new Error("No tab with id " + tabId);
+        if (properties.url) { tab.url = properties.url; tab.status = "complete"; delete tab.pendingUrl; }
+        if (properties.active === true) {
+          for (const other of tabs) if (other.windowId === tab.windowId) other.active = false;
+          tab.active = true;
+        }
+        if (properties.pinned !== undefined) tab.pinned = properties.pinned;
+        tab.lastAccessed = stamp;
+        return structuredClone(tab);
       }
     },
     alarms: { onAlarm: event(), get: async () => ({}), create: async () => {}, clear: async () => {} }
@@ -248,7 +268,18 @@ function worker(seed = {}) {
     stamp = payload.at;
     return send({ kind: "tp.webstate", pageId: "page", lease, payload });
   }
-  return { tabs, sender, send, deliver, notices, local, session, chrome, setClock: value => { stamp = value; } };
+  async function activate(tabId) {
+    const tab = tabs.find(item => item.id === tabId);
+    if (!tab) throw new Error("missing tab " + tabId);
+    for (const other of tabs) if (other.windowId === tab.windowId) other.active = false;
+    tab.active = true;
+    for (const listener of chrome.tabs.onActivated.listeners) listener({ tabId, windowId: tab.windowId });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  return { tabs, sender, send, deliver, notices, local, session, chrome,
+    setClock: value => { stamp = value; },
+    setFocusedWindow: value => { focusedWindowId = value; },
+    activate };
 }
 
 test("worker rejects the old page lease and reuses a correctly verified conversation", async () => {
@@ -672,9 +703,9 @@ test("different revisions never reuse a successful navigation result; failed sec
   };
   const update = app.chrome.tabs.update;
   let focusAttempts = 0;
-  app.chrome.tabs.update = async tabId => {
+  app.chrome.tabs.update = async (tabId, properties) => {
     // The hardened path creates an inactive tab and must focus it once.
-    if (!app.tabs.find(tab => tab.id === tabId)?.active && ++focusAttempts === 1) return update(tabId);
+    if (!app.tabs.find(tab => tab.id === tabId)?.active && ++focusAttempts === 1) return update(tabId, properties);
     throw new Error("second focus failed");
   };
   const first = app.send({ kind: "tp.open", id, revision: a.slice("tp-reply:".length) });
@@ -773,12 +804,12 @@ test("an activation event during an in-flight focus cannot discard the new guard
   const a = [...app.notices.keys()][0];
   await app.deliver(report(now + 15_000, row(updateB), { message: message(updateB, now + 15_000, "focus-new") }));
   const b = [...app.notices.keys()].find(key => key !== a);
-  const target = { id: 9, windowId: 1, url: web.conversationUrl(id, agent), status: "complete", active: false };
+  const target = { id: 9, windowId: 2, url: web.conversationUrl(id, agent), status: "complete", active: false };
   app.tabs.push(target);
   let release, waiting = false;
   const gate = new Promise(resolve => { release = resolve; });
   const update = app.chrome.tabs.update;
-  app.chrome.tabs.update = async tabId => { waiting = true; await gate; return update(tabId); };
+  app.chrome.tabs.update = async (tabId, properties) => { waiting = true; await gate; return update(tabId, properties); };
   const opening = app.send({ kind: "tp.open", id, revision: a.slice("tp-reply:".length) });
   await until(() => waiting);
   app.chrome.tabs.onActivated.listeners[0]({ tabId: 7, windowId: 1 });
@@ -1055,9 +1086,9 @@ test("P1 new tab is not activated before its version guard is persisted", async 
     createdInactive = args.active === false;
     return create(args);
   };
-  app.chrome.tabs.update = async tabId => {
+  app.chrome.tabs.update = async (tabId, properties) => {
     protectedBeforeFocus = !!app.session.data["tp-web-jump-tabs-v1"]?.[tabId];
-    return update(tabId);
+    return update(tabId, properties);
   };
   assert.equal((await app.send({ kind: "tp.open", id, revision: oldRevision })).ok, true);
   assert.equal(createdInactive, true);
@@ -2919,4 +2950,167 @@ test("toast close hides only the exact deadline event and leaves its next remind
   assert.notEqual(next.eventKey,event.eventKey);
   assert.equal(rules.toastClosed(app.local.data[web.keys.state],id,next.eventKey,next.key),false);
   assert.equal((await app.send({kind:"tp.toast.close",id,key:event.eventKey,alertKey:event.key})).ok,false);
+});
+
+
+test("symbol defaults use a cohesive transport set and sanitize grapheme clusters", () => {
+  assert.deepEqual(ui.symbolDefaults, { running: "▶", attention: "Ⅱ", stuck: "■" });
+  assert.deepEqual(ui.symbols(undefined), { enabled: true, running: "▶", attention: "Ⅱ", stuck: "■" });
+  assert.equal(ui.symbols({ enabled: false }).enabled, false);
+  assert.equal(ui.symbols({ enabled: "false" }).enabled, true);
+  assert.equal(ui.symbols({ running: "" }).running, "");
+  assert.equal(ui.symbols({ running: "😀😀😀" }).running, "😀😀");
+  assert.equal(ui.symbols({ running: "👨‍👩‍👧‍👦A" }).running, "👨‍👩‍👧‍👦A");
+  assert.equal(ui.symbols({ running: "\u0000 A\n" }).running, "A");
+  assert.equal(ui.openMode(undefined), "newtab");
+  assert.equal(ui.openMode("reuse"), "reuse");
+  assert.equal(ui.openMode("invalid"), "newtab");
+});
+
+test("reuse mode prefers an already-open target conversation over every MRU candidate", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const target = { id: 9, windowId: 2, url: web.conversationUrl(id, agent), status: "complete", active: false };
+  const recent = { id: 10, windowId: 1, url: web.conversationUrl("77", agent), status: "complete", active: true };
+  app.tabs.push(target, recent);
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(target.active, true);
+  assert.equal(recent.active, true, "the old window keeps its own active tab");
+  assert.equal(recent.url, web.conversationUrl("77", agent));
+  assert.equal(target.url, web.conversationUrl(id, agent));
+});
+
+test("reuse mode selects focused-window MRU, allows pinned tabs and skips audible tabs", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: { [recentKey]: { focusedWindowId: 1, global: [11, 10, 9], windows: { "1": [10, 9], "2": [11] } } }
+  });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const audible = { id: 10, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false, audible: true, lastAccessed: 90 };
+  const pinned = { id: 9, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false, pinned: true, lastAccessed: 80 };
+  const global = { id: 11, windowId: 2, url: web.conversationUrl("72", agent), status: "complete", active: true, lastAccessed: 100 };
+  app.tabs.push(audible, pinned, global);
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(pinned.url, web.conversationUrl(id, agent));
+  assert.equal(pinned.active, true);
+  assert.equal(pinned.pinned, true);
+  assert.equal(global.url, web.conversationUrl("72", agent));
+});
+
+test("reuse mode prefers the active DataAgent tab, then falls back to global MRU across windows", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: { [recentKey]: { focusedWindowId: 1, global: [10, 9], windows: { "1": [9], "2": [10] } } }
+  });
+  await app.deliver(report(now, row()));
+  const active = app.tabs[0];
+  active.url = web.conversationUrl("80", agent);
+  const other = { id: 9, windowId: 1, url: web.conversationUrl("81", agent), status: "complete", active: false };
+  const remote = { id: 10, windowId: 2, url: web.conversationUrl("82", agent), status: "complete", active: true };
+  app.tabs.push(other, remote);
+  const first = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(first.ok, true);
+  assert.equal(active.url, web.conversationUrl(id, agent));
+  assert.equal(other.url, web.conversationUrl("81", agent));
+  assert.equal(remote.url, web.conversationUrl("82", agent));
+
+  // A focused window without a usable DataAgent tab falls back to global MRU.
+  app.tabs[0].active = false;
+  app.tabs[0].discarded = true;
+  other.discarded = true;
+  app.tabs.push({ id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true });
+  app.setFocusedWindow(1);
+  const packet = report(now + 5_000, row(now + 1_000));
+  const otherId = "43";
+  packet.conversations.push({ ...row(now + 1_000), id: otherId, name: "跨窗口回退" });
+  packet.queues[otherId] = { sessionState: "IDLE", pending: [] };
+  packet.queueAt[otherId] = packet.at;
+  packet.lastMessages[otherId] = message(old, packet.at, "history-43");
+  await app.deliver(packet);
+  const otherTask = app.local.data[web.keys.state].tasks[otherId];
+  const second = await app.send({ kind: "tp.open", id: otherId, revision: rules.revision(otherTask) });
+  assert.equal(second.ok, true);
+  assert.equal(remote.url, web.conversationUrl(otherId, agent));
+});
+
+test("reuse mode skips a tab with a pending jump guard and falls back to the next safe candidate", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1", jumpKey = "tp-web-jump-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: {
+      [recentKey]: { focusedWindowId: 1, global: [9, 10], windows: { "1": [9, 10] } },
+      [jumpKey]: { "9": { cid: "70", token: "deferred", deferredRead: true } }
+    }
+  });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const guarded = { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false };
+  const safe = { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false, audible: false };
+  app.tabs.push(guarded, safe, { id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true });
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(guarded.url, web.conversationUrl("70", agent));
+  assert.equal(safe.url, web.conversationUrl(id, agent));
+  assert.equal(app.session.data[jumpKey]["9"].token, "deferred");
+});
+
+test("reuse mode falls back to new tab when no safe DataAgent page exists; newtab remains default", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  app.tabs[0].discarded = true;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, 2);
+  assert.equal(app.tabs[0].url, web.page);
+  assert.equal(app.tabs[1].url, web.conversationUrl(id, agent));
+  assert.equal(app.tabs[1].active, true);
+});
+
+test("recent DataAgent tab order persists in session storage and is rebuilt from lastAccessed after restart", async () => {
+  const app = worker();
+  const first = { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false };
+  const second = { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: true };
+  app.tabs.push(first, second);
+  await app.activate(9);
+  await app.activate(10);
+  await until(() => app.session.data["tp-web-recent-da-tabs-v1"]?.windows?.["1"]?.[0] === 10,
+    "recent DataAgent MRU persisted");
+  const recent = app.session.data["tp-web-recent-da-tabs-v1"];
+  assert.deepEqual(recent.windows["1"].slice(0, 2), [10, 9]);
+  const restored = worker({ local: { [ui.keys.openMode]: "reuse" }, session: app.session.data });
+  await restored.deliver(report(now, row()));
+  restored.tabs[0].active = false;
+  restored.tabs.push(
+    { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false },
+    { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false }
+  );
+  const result = await restored.send({ kind: "tp.open", id, revision: rules.revision(currentTask(restored)) });
+  assert.equal(result.ok, true);
+  assert.equal(restored.tabs.find(tab => tab.id === 10).url, web.conversationUrl(id, agent));
+
+  // A full browser restart clears storage.session. Chrome lastAccessed rebuilds MRU.
+  const rebuilt = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await rebuilt.deliver(report(now, row()));
+  rebuilt.tabs[0].active = false;
+  rebuilt.tabs.push(
+    { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false, lastAccessed: now - 10_000 },
+    { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false, lastAccessed: now - 1_000 },
+    { id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true }
+  );
+  const rebuiltResult = await rebuilt.send({ kind: "tp.open", id, revision: rules.revision(currentTask(rebuilt)) });
+  assert.equal(rebuiltResult.ok, true);
+  assert.equal(rebuilt.tabs.find(tab => tab.id === 10).url, web.conversationUrl(id, agent));
+  assert.equal(rebuilt.tabs.length, 4);
 });

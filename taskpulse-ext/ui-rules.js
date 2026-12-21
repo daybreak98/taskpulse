@@ -3,19 +3,30 @@
   const keys = {
     enabled: "tp-web-global-enabled", position: "tp-web-position",
     grouping: "tp-web-grouping", tabGroups: "tp-web-tab-groups", hidden: "tp-web-hidden",
-    symbols: "tp-web-symbols",
+    symbols: "tp-web-symbols", openMode: "tp-web-open-mode",
     surface: tabId => "tp-web-surface:" + tabId,
     toast: tabId => "tp-web-toast:" + tabId
   };
   const origins = ["http://*/*", "https://*/*"];
   // 胶囊三个颜色的状态符号：默认开启，可按状态自定义（最长 2 个字符，留空表示不显示）。
-  const symbolDefaults = Object.freeze({ running: "…", attention: "✉", stuck: "!" });
+  // A restrained transport-control set: play = processing, pause = waiting,
+  // stop = blocked. Monochrome glyphs remain legible at capsule scale.
+  const symbolDefaults = Object.freeze({ running: "▶", attention: "Ⅱ", stuck: "■" });
+  const openModeDefaults = "newtab";
+  function openMode(value) { return value === "reuse" ? "reuse" : openModeDefaults; }
   function symbols(value) {
     const raw = value && typeof value === "object" ? value : {};
-    const glyph = (v, fallback) => typeof v !== "string" ? fallback :
-      Array.from(v.replace(/[\u0000-\u001f\u007f-\u009f]/gu, "").replace(/\s+/gu, "")).slice(0, 2).join("");
+    const glyph = (v, fallback) => {
+      if (typeof v !== "string") return fallback;
+      const clean = v.replace(/[\u0000-\u001f\u007f-\u009f]/gu, "").replace(/\s+/gu, "");
+      if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+        return [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(clean)]
+          .slice(0, 2).map(item => item.segment).join("");
+      }
+      return Array.from(clean).slice(0, 2).join("");
+    };
     return {
-      enabled: raw.enabled !== false,
+      enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
       running: glyph(raw.running, symbolDefaults.running),
       attention: glyph(raw.attention, symbolDefaults.attention),
       stuck: glyph(raw.stuck, symbolDefaults.stuck)
@@ -135,5 +146,5 @@
     const platform = clean(task.group) || "未分组";
     return { key: "da:" + platform, name: platform, color: "" };
   }
-  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, symbols, symbolDefaults };
+  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, symbols, symbolDefaults, openMode, openModeDefaults };
 })();

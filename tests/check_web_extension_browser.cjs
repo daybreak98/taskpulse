@@ -290,6 +290,8 @@ async function trial() {
     assert.deepEqual(await horizontal.boundingBox(), { x: 1172, y: 26, width: vertical.height, height: vertical.width });
     assert.equal(await horizontal.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     assert.deepEqual(await readPalette(horizontal), await readPalette(compact));
+    assert.deepEqual(await horizontal.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
+    assert.deepEqual(await compact.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
     assert.equal(await panel.locator("[data-mode='dataagent']").getAttribute("aria-pressed"), "true");
@@ -515,6 +517,37 @@ async function trial() {
     const openedOptions = context.waitForEvent("page", { timeout: 10_000 });
     await createdPanel.locator(".settings").click();
     const options = monitor(await openedOptions);
+    await options.locator("#open-mode").waitFor();
+    assert.equal(await options.locator("#open-mode").inputValue(), "newtab");
+    assert.deepEqual(await Promise.all(["#symbol-running", "#symbol-attention", "#symbol-stuck"]
+      .map(selector => options.locator(selector).inputValue())), ["▶", "Ⅱ", "■"]);
+    assert.equal(await options.locator("#symbol-running").getAttribute("maxlength"), null);
+    await options.locator("#symbol-running").fill("😀😀😀");
+    async function waitStoredSymbol(expected) {
+      for (let i=0;i<40;i++) {
+        const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-symbols"))["tp-web-symbols"]?.running);
+        if(value===expected) return;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-symbols"))["tp-web-symbols"]?.running),expected);
+    }
+    await waitStoredSymbol("😀😀");
+    assert.equal(await options.locator("#symbol-running").inputValue(),"😀😀");
+    await options.locator("#symbols-reset").click();
+    await waitStoredSymbol("▶");
+    assert.equal(await horizontal.locator(".number-symbol").first().textContent(),"▶");
+    async function waitOpenMode(expected) {
+      for (let i=0;i<40;i++) {
+        const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]);
+        if(value===expected) return;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]),expected);
+    }
+    await options.locator("#open-mode").selectOption("reuse");
+    await waitOpenMode("reuse");
+    await options.locator("#open-mode").selectOption("newtab");
+    await waitOpenMode("newtab");
     await options.locator("#global").click();
     await options.locator("#global").filter({ hasText: "关闭全网页显示" }).waitFor();
     const external = monitor(await context.newPage());
@@ -1108,7 +1141,97 @@ async function trialCleanup() {
   }
 }
 
-trial().then(trialCleanup).catch(error => {
+
+
+// A single isolated headless profile verifies that the active collector tab can
+// be reused, reloaded and re-elected without opening a second DataAgent page.
+async function trialReuse() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "taskpulse-reuse-"));
+  const fixture = await startFixture();
+  const app = fixture.origin + "/ai/data-agent";
+  let context;
+  try {
+    const extension = await installFixtureCopy(dir, fixture.origin);
+    context = await chromium.launchPersistentContext(path.join(dir, "profile"), {
+      channel: "chromium", headless: true, viewport: { width: 1400, height: 880 },
+      ignoreDefaultArgs: ["--disable-extensions"],
+      args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension, "--no-proxy-server"]
+    });
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker", { timeout: 10_000 });
+    const page = context.pages()[0];
+    await page.goto(app + "?demo=single-tab");
+    const readState = () => worker.evaluate(async () => (await chrome.storage.local.get("tp-web-state-v1"))["tp-web-state-v1"]);
+    const readLeader = () => worker.evaluate(async () => (await chrome.storage.session.get("tp-web-leader-v1"))["tp-web-leader-v1"]);
+    async function waitState(predicate, label) {
+      let state;
+      for (let i=0;i<100;i++) {
+        state=await readState();
+        if (predicate(state)) return state;
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      assert.fail(label+": "+JSON.stringify(state));
+    }
+    await waitState(s => s?.tasks["12"]?.messageObservedAt && s?.tasks["13"]?.messageObservedAt,
+      "initial conversations observed");
+    const originalLeader = await readLeader();
+    assert.ok(originalLeader?.tabId);
+    await worker.evaluate(() => chrome.storage.local.set({ "tp-web-open-mode": "reuse" }));
+    const root = "#taskpulse-web-capsule";
+    const compact = page.locator(root + " .compact");
+    await compact.hover();
+    const panel = page.locator(root + " .panel");
+    await panel.waitFor({state:"visible"});
+    const group = panel.locator(".group-head").filter({hasText:"数据质量"});
+    if (await group.getAttribute("aria-expanded")==="false") await group.click();
+    const before = context.pages().filter(p => p.url().includes("/ai/data-agent")).length;
+    await panel.locator("[data-cid='12']").click();
+    await page.waitForURL(/conversationId=12/, {timeout:15_000});
+    assert.equal(context.pages().filter(p => p.url().includes("/ai/data-agent")).length,before,
+      "reuse mode must keep the DataAgent tab count stable");
+    let elected;
+    for(let i=0;i<100;i++){
+      elected=await readLeader();
+      if(elected?.tabId===originalLeader.tabId && elected.pageId!==originalLeader.pageId) break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.equal(elected?.tabId,originalLeader.tabId,"reused collector tab was not re-elected");
+    assert.notEqual(elected?.pageId,originalLeader.pageId,"new document did not receive a fresh page identity");
+    await waitState(s=>s?.tasks["13"]?.messageObservedAt,"collector resumed after reuse navigation");
+
+    // Reuse the same tab again for another unopened conversation.
+    await compact.hover();
+    await panel.waitFor({state:"visible"});
+    if (await group.getAttribute("aria-expanded")==="false") await group.click();
+    await panel.locator("[data-cid='13']").click();
+    await page.waitForURL(/conversationId=13/,{timeout:15_000});
+    assert.equal(context.pages().filter(p=>p.url().includes("/ai/data-agent")).length,before);
+    console.log("Reuse mode navigated the sole collector tab twice and recovered its leader lease");
+
+    // An already-open target remains higher priority than the MRU reusable tab.
+    const target = await context.newPage();
+    await target.goto(app+"?agentId=515&conversationId=12&openHistory=true");
+    await page.bringToFront();
+    await compact.hover();
+    await panel.waitFor({state:"visible"});
+    if (await group.getAttribute("aria-expanded")==="false") await group.click();
+    await panel.locator("[data-cid='12']").click();
+    await target.waitForLoadState("domcontentloaded");
+    for(let i=0;i<50;i++){
+      const active=await worker.evaluate(async()=> (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.url);
+      if(active?.includes("conversationId=12")) break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.match(await worker.evaluate(async()=> (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.url),/conversationId=12/);
+    assert.match(page.url(),/conversationId=13/,"reuse candidate was navigated instead of focusing the existing target");
+    console.log("Existing target tab takes priority over reuse mode");
+  } finally {
+    await context?.close();
+    await new Promise(resolve=>fixture.server.close(resolve));
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+}
+
+trial().then(trialCleanup).then(trialReuse).catch(error => {
   console.error(error);
   process.exitCode = 1;
 });

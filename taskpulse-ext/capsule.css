@@ -60,8 +60,9 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .number > * { position: relative; }
 /* 状态符号（思考中 / 待回复 / 阻塞），由「显示设置」开启与自定义 */
 .number-symbol {
-  display: none; font-style: normal; font-size: 11px; font-weight: 700; line-height: 1;
-  letter-spacing: 0; opacity: .95; pointer-events: none;
+  display: none; font-family: "Apple Symbols", "Segoe UI Symbol", "Noto Sans Symbols 2", sans-serif;
+  font-style: normal; font-size: 11px; font-weight: 650; line-height: 1;
+  letter-spacing: -.02em; opacity: .96; pointer-events: none;
 }
 .window.symbols .number-symbol { display: block; }
 .window.symbols .number { font-size: 14px; }

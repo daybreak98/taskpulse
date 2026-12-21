@@ -3,6 +3,10 @@ importScripts("config.js", "state.js", "ui-rules.js", "surface-worker.js");
 
 const web = globalThis.TaskPulseWeb;
 const rules = globalThis.TaskPulseState;
+const ui = globalThis.TaskPulseUI;
+const RECENT_DA_TABS_KEY = "tp-web-recent-da-tabs-v1";
+const RECENT_DA_LIMIT = 16;
+let recentDaLane = Promise.resolve();
 const ALARM = "tp-web-sync";
 const REPLY_NOTICE = "tp-reply:";
 const LOCAL_NOTICE = "tp-local:";
@@ -78,6 +82,124 @@ const isUsable = tab => !!tab?.url && tab.status === "complete" &&
   (!tab.pendingUrl || tab.pendingUrl === tab.url) && !tab.discarded && !tab.frozen;
 const isReady = tab => isPage(tab) && isUsable(tab);
 const pages = () => chrome.tabs.query({ url: web.match });
+
+function normalizeRecentDaTabs(value) {
+  const raw = value && typeof value === "object" ? value : {};
+  const ids = list => Array.isArray(list) ? [...new Set(list.filter(id =>
+    Number.isSafeInteger(id) && id > 0))].slice(0, RECENT_DA_LIMIT) : [];
+  const windows = {};
+  if (raw.windows && typeof raw.windows === "object" && !Array.isArray(raw.windows)) {
+    for (const [key, list] of Object.entries(raw.windows)) {
+      if (!/^[1-9]\d*$/.test(key)) continue;
+      const clean = ids(list);
+      if (clean.length) windows[key] = clean;
+    }
+  }
+  return {
+    focusedWindowId: Number.isSafeInteger(raw.focusedWindowId) && raw.focusedWindowId > 0 ? raw.focusedWindowId : 0,
+    global: ids(raw.global),
+    windows
+  };
+}
+
+async function getRecentDaTabs() {
+  const saved = await chrome.storage.session.get(RECENT_DA_TABS_KEY).catch(() => null);
+  return normalizeRecentDaTabs(saved?.[RECENT_DA_TABS_KEY]);
+}
+
+function mutateRecentDaTabs(mutator) {
+  const result = recentDaLane.then(async () => {
+    const state = await getRecentDaTabs();
+    await mutator(state);
+    await chrome.storage.session.set({ [RECENT_DA_TABS_KEY]: normalizeRecentDaTabs(state) });
+  });
+  recentDaLane = result.catch(info);
+  return result;
+}
+
+async function rememberRecentDaTab(tab) {
+  if (!isReady(tab)) return false;
+  const id = tab.id, windowId = tab.windowId;
+  if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(windowId) || windowId <= 0) return false;
+  await mutateRecentDaTabs(state => {
+    const front = (list, value) => [value, ...(list || []).filter(item => item !== value)].slice(0, RECENT_DA_LIMIT);
+    state.global = front(state.global, id);
+    state.windows[String(windowId)] = front(state.windows[String(windowId)], id);
+  });
+  return true;
+}
+
+async function forgetRecentDaTab(tabId) {
+  if (!Number.isSafeInteger(tabId) || tabId <= 0) return;
+  await mutateRecentDaTabs(state => {
+    state.global = state.global.filter(id => id !== tabId);
+    for (const key of Object.keys(state.windows)) {
+      state.windows[key] = state.windows[key].filter(id => id !== tabId);
+      if (!state.windows[key].length) delete state.windows[key];
+    }
+  });
+}
+
+async function setRecentFocusedWindow(windowId) {
+  if (!Number.isSafeInteger(windowId) || windowId <= 0) return;
+  await mutateRecentDaTabs(state => { state.focusedWindowId = windowId; });
+}
+
+async function getOpenMode() {
+  const saved = await chrome.storage.local.get(ui.keys.openMode).catch(() => null);
+  return ui.openMode(saved?.[ui.keys.openMode]);
+}
+
+function reusableDataAgentTab(tab) {
+  return isReady(tab) && tab.audible !== true && !jumpTabs.has(tab.id) &&
+    !opening.has(web.conversationId(tab.url));
+}
+
+async function pickRecentDataAgentTab() {
+  await jumpReady;
+  const [available, recent, focused] = await Promise.all([
+    pages(), getRecentDaTabs(), chrome.windows.getLastFocused({}).catch(() => null)
+  ]);
+  const candidates = available.filter(isReady);
+  const byId = new Map(candidates.map(tab => [tab.id, tab]));
+  const ordered = [], seen = new Set();
+  const push = tab => {
+    if (!tab || seen.has(tab.id) || !reusableDataAgentTab(tab)) return;
+    seen.add(tab.id);
+    ordered.push(tab);
+  };
+  // 1. The active DataAgent tab in the currently focused window.
+  const preferredWindowId = focused?.focused && Number.isSafeInteger(focused.id) ?
+    focused.id : recent.focusedWindowId;
+  if (Number.isSafeInteger(preferredWindowId) && preferredWindowId > 0) {
+    if (focused?.focused && focused.id === preferredWindowId) {
+      const [active] = await chrome.tabs.query({ active: true, windowId: preferredWindowId }).catch(() => []);
+      const actual = active && await chrome.tabs.get(active.id).catch(() => null);
+      if (actual?.windowId === preferredWindowId && actual.active) push(actual);
+    }
+    // 2. The most recently activated DataAgent tab in that window.
+    for (const id of recent.windows[String(preferredWindowId)] || []) push(byId.get(id));
+  }
+  // 3. Global MRU, then Chrome's lastAccessed timestamp after a full restart
+  // (storage.session is cleared by browser restart).
+  for (const id of recent.global) push(byId.get(id));
+  candidates.sort((a, b) => (Number(b.lastAccessed) || 0) - (Number(a.lastAccessed) || 0) ||
+    Number(b.active) - Number(a.active) || b.id - a.id);
+  for (const tab of candidates) push(tab);
+  // Prune closed/out-of-scope IDs without changing the MRU order of survivors.
+  const valid = new Set(candidates.map(tab => tab.id));
+  if (recent.global.some(id => !valid.has(id)) ||
+      Object.values(recent.windows).some(list => list.some(id => !valid.has(id)))) {
+    await mutateRecentDaTabs(state => {
+      state.global = state.global.filter(id => valid.has(id));
+      for (const key of Object.keys(state.windows)) {
+        state.windows[key] = state.windows[key].filter(id => valid.has(id));
+        if (!state.windows[key].length) delete state.windows[key];
+      }
+    });
+  }
+  return ordered[0] || null;
+}
 
 async function signal(tabId, message) {
   let timeout;
@@ -684,7 +806,9 @@ async function raiseWindow(tab) {
 
 async function focusTab(tab) {
   const current = await chrome.tabs.update(tab.id, { active: true });
-  return { tab: current, focused: await raiseWindow(current) };
+  const focused = await raiseWindow(current);
+  if (focused && isReady(current)) void rememberRecentDaTab(current).catch(info);
+  return { tab: current, focused };
 }
 
 function waitForLanding(tabId, id) {
@@ -722,20 +846,86 @@ function waitForLanding(tabId, id) {
 async function focusConversation(cid, agentId, revision) {
   const newGuard = () => ({ cid, revision, token: crypto.randomUUID(), at: Date.now() });
   for (const candidate of await pages()) {
-    if (!matchesConversation(candidate, cid, agentId)) continue;
     const actual = await chrome.tabs.get(candidate.id).catch(() => null);
-    if (!isReady(actual) || !matchesConversation(actual, cid, agentId)) continue;
-    const previous = jumpTabs.get(actual.id), guard = newGuard();
-    await rememberJump(actual.id, guard);
-    const result = await focusTab(actual).catch(() => null);
-    const arrived = result?.focused ? await foregroundPage() : null;
-    if (arrived?.id === actual.id && matchesConversation(arrived, cid, agentId)) {
-      return { tabId: actual.id, guard, previous, agentId };
+    const currentMatch = matchesConversation(actual, cid, agentId);
+    const pendingMatch = actual?.pendingUrl &&
+      matchesConversation({ url: actual.pendingUrl }, cid, agentId);
+    if (!currentMatch && !pendingMatch) continue;
+    let target = isReady(actual) && currentMatch ? actual : await waitForLanding(actual.id, cid);
+    if (!target) {
+      const latest = await chrome.tabs.get(candidate.id).catch(() => null);
+      const stillLanding = latest &&
+        (matchesConversation(latest, cid, agentId) ||
+         latest.pendingUrl && matchesConversation({ url: latest.pendingUrl }, cid, agentId));
+      // An already-open target is authoritative even while it is loading;
+      // leave the notice retryable rather than opening a duplicate.
+      if (stillLanding) return null;
+      continue;
     }
-    await abandonJump(actual.id, guard, previous);
+    if (!isReady(target) || !matchesConversation(target, cid, agentId)) continue;
+    const previous = jumpTabs.get(target.id), guard = newGuard();
+    // A deferred-read guard belongs to an earlier exact reply. Preserve it
+    // rather than replacing its version fence with a newer navigation.
+    if (previous?.deferredRead) {
+      const result = await focusTab(target).catch(() => null);
+      const arrived = result?.focused ? await foregroundPage() : null;
+      if (arrived?.id === target.id && matchesConversation(arrived, cid, agentId))
+        return { tabId: target.id, guard: previous, previous: null, agentId };
+      return null;
+    }
+    await rememberJump(target.id, guard);
+    const result = await focusTab(target).catch(() => null);
+    const arrived = result?.focused ? await foregroundPage() : null;
+    if (arrived?.id === target.id && matchesConversation(arrived, cid, agentId)) {
+      return { tabId: target.id, guard, previous, agentId };
+    }
+    await abandonJump(target.id, guard, previous);
   }
+
   const url = web.conversationUrl(cid, agentId);
   if (!url) return null;
+
+  if (await getOpenMode() === "reuse") {
+    const candidate = await pickRecentDataAgentTab();
+    if (candidate) {
+      const actual = await chrome.tabs.get(candidate.id).catch(() => null);
+      if (reusableDataAgentTab(actual)) {
+        const previous = jumpTabs.get(actual.id), guard = newGuard();
+        // Persist the version fence before replacing the page. This also
+        // protects a reused collector while it is navigating and re-electing.
+        await rememberJump(actual.id, guard);
+        let updated = null;
+        try { updated = await chrome.tabs.update(actual.id, { url, active: true }); }
+        catch (error) { info(error); }
+        if (updated) {
+          const focused = await raiseWindow(updated).catch(() => false);
+          const landed = focused ? await waitForLanding(actual.id, cid) : null;
+          const arrived = landed ? await foregroundPage() : null;
+          if (arrived?.id === actual.id && matchesConversation(arrived, cid, agentId)) {
+            void rememberRecentDaTab(arrived).catch(info);
+            return { tabId: actual.id, guard, previous, agentId };
+          }
+          const latest = await chrome.tabs.get(actual.id).catch(() => null);
+          const targetInFlight = latest &&
+            (matchesConversation(latest, cid, agentId) ||
+             latest.pendingUrl && matchesConversation({ url: latest.pendingUrl }, cid, agentId));
+          await abandonJump(actual.id, guard, previous);
+          // If the target has landed or is still loading in this tab, do not
+          // create a duplicate. Keep the notice retryable until focus succeeds.
+          if (targetInFlight) return null;
+        } else {
+          await abandonJump(actual.id, guard, previous);
+          const latest = await chrome.tabs.get(actual.id).catch(() => null);
+          const targetInFlight = latest &&
+            (matchesConversation(latest, cid, agentId) ||
+             latest.pendingUrl && matchesConversation({ url: latest.pendingUrl }, cid, agentId));
+          if (targetInFlight) return null;
+        }
+      }
+    }
+  }
+
+  // Default mode, or no safe reusable DataAgent tab: preserve new-tab behavior.
   // Never activate a newly created tab before its guard is durable.
   const created = await chrome.tabs.create({ url, active: false });
   const guard = newGuard();
@@ -1154,16 +1344,21 @@ chrome.tabs.onUpdated.addListener((id, change) => {
         currentGuard.cid !== cid && tab.status === "complete" && tab.url !== "about:blank" &&
         (!tab.pendingUrl || tab.pendingUrl === tab.url)) await forgetJump(id, true);
     if (isPage(tab)) {
+      if (isReady(tab) && tab.active) void rememberRecentDaTab(tab).catch(info);
       refreshLeader();
       if (change.url && tab.active) void relayActivity({ route: true }, { tab }).catch(() => {});
       if (tab.active && !jumpTabs.has(id) && !opening.has(cid) && (change.url || change.status === "complete")) {
         await serialize(() => markVisited(id, tab.windowId));
       }
-    } else if ((await getLeader())?.tabId === id) refreshLeader();
+    } else {
+      if (change.url) void forgetRecentDaTab(id).catch(info);
+      if ((await getLeader())?.tabId === id) refreshLeader();
+    }
   })().catch(info);
 });
 chrome.tabs.onRemoved.addListener(id => {
   focusEpoch++;
+  void forgetRecentDaTab(id).catch(info);
   const guard = jumpTabs.get(id);
   if (!(guard?.deferredRead && guard.visited)) void forgetJump(id);
   void getLeader().then(leader => { if (leader?.tabId === id) refreshLeader(); }).catch(info);
@@ -1171,6 +1366,7 @@ chrome.tabs.onRemoved.addListener(id => {
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   focusEpoch++;
   surfaces.activate(tabId);
+  void chrome.tabs.get(tabId).then(tab => rememberRecentDaTab(tab)).catch(info);
   // 切回 DataAgent 标签 = 用户在用它
   void (async () => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -1196,6 +1392,9 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 chrome.windows.onFocusChanged.addListener(windowId => {
   focusEpoch++;
   if (windowId >= 0) void (async () => {
+    await setRecentFocusedWindow(windowId);
+    const [active] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+    if (isReady(active)) await rememberRecentDaTab(active);
     const tabs = await chrome.tabs.query({ windowId, url: web.match }).catch(() => []);
     if (tabs.some(isReady)) await wakeLeaderActivity("");
   })().catch(info);

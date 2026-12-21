@@ -1,7 +1,7 @@
-# TaskPulse 网页版 · 本地构建说明（v2.2.4 / 2026-12-20）
+# TaskPulse 网页版 · 本地构建说明（v2.2.5 / 2026-12-21）
 
 - 基线：`origin/master` @ `6d40542`（上游 manifest 版本 2.1.1）
-- 本构建在其之上累积了下列本地补丁，manifest 版本标为 **2.2.0** 以便与商店/上游区分
+- 本构建在其之上累积了下列本地补丁，manifest 版本标为 **2.2.5** 以便与商店/上游区分
 - 安装方式不变：`edge://extensions` → 开发人员模式 → 加载解压缩的扩展 → 选本目录
 
 ## 相对上游 2.1.1 的变化
@@ -67,3 +67,13 @@
 
 - `agentIdList` 仍是 `[515, 2528, 4033]`（`config.js`），发给用其他 agent 的同事前需要改这一行。
 - 两个变体：标准版（可选全网页悬浮）与本目录同级的 `-dataagent-only`（仅 DataAgent 域名，无全站权限）。
+
+
+## v2.2.5（2026-12-21.1）
+- 状态符号改为统一的播放控制语义：蓝色 ▶（运行/思考）、黄色 Ⅱ（暂停/等待处理）、红色 ■（停止/阻塞）；保留自定义和关闭能力。
+- 符号长度按 Unicode grapheme cluster 限制为最多 2 个可见字符；移除 HTML maxlength 的 UTF-16 截断差异，异常 enabled 值回退为默认开启。
+- 「显示设置」新增会话跳转模式：默认 newtab；可选 reuse。
+- reuse 先定位已打开的目标会话；目标未打开时，按当前聚焦窗口活动 DataAgent → 当前窗口 MRU → 全局 MRU 选择最近标签。Service Worker 重启使用 storage.session MRU；浏览器完整重启使用 Tab.lastAccessed 重建。
+- 复用时允许 pinned，跳过 audible、discarded/frozen/loading 和带未完成 jump guard 的标签；无安全候选回退新开。复用采集 leader 时沿用 jump guard / waitForLanding，依赖现有 refreshLeader 重新选举。
+- 所有列表行、网页提示、系统通知和侧栏仍统一走 openTask；前端只传会话 ID / 回复版本，不传任意 URL 或 tabId。newtab 默认路径保持原行为。
+- 构建版本：manifest 2.2.5，capsule data-build 2026-12-21.1。
