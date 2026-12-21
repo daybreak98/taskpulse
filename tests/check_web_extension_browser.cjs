@@ -249,7 +249,7 @@ async function trial() {
     const vertical = await compact.boundingBox();
     assert.deepEqual(vertical, { x: 1372, y: 22, width: 28, height: 96 });
     const pillFont = await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize);
-    assert.equal(pillFont, "16px");
+    assert.equal(pillFont, "14px"); // symbols occupy the line above the count
     async function assertFitsContentViewport(page, locator) {
       let bounds, size;
       for (let i = 0; i < 60; i++) {
