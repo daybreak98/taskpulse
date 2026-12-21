@@ -232,9 +232,9 @@ function worker(seed = {}) {
         const created = { id: Math.max(100, ...tabs.map(tab => tab.id + 1)), windowId, url,
           status: "complete", active, lastAccessed: stamp };
         tabs.push(created);
-        return structuredClone(created);
+        return created;
       },
-      update: async (tabId, properties = {}) => {
+      update: async (tabId, properties = { active: true }) => {
         const tab = tabs.find(item => item.id === tabId);
         if (!tab) throw new Error("No tab with id " + tabId);
         if (properties.url) { tab.url = properties.url; tab.status = "complete"; delete tab.pendingUrl; }
@@ -2441,8 +2441,13 @@ async function lowLoadCollector({ rows, stamp = now, opened = [], initialState,
   let durable = structuredClone(initialState || rules.blank()), interval;
   const requests = [], reports = [], replies = [], pauses = [], listeners = [];
   const success = data => ({ ok: true, json: async () => ({ success: true, data }) });
+  const localWrites = {};
   const chrome = {
-    storage: { local: { get: async key => ({ [key]: key === web.keys.opened ? opened : durable }) } },
+    storage: { local: {
+      get: async key => ({ [key]: key === web.keys.opened ? opened :
+        key === web.keys.state ? durable : localWrites[key] }),
+      set: async values => { Object.assign(localWrites, structuredClone(values)); }
+    } },
     runtime: { id: "low-load-fixture", onMessage: { addListener: fn => listeners.push(fn) },
       sendMessage: async packet => {
         if (packet.kind === "tp.pressure") {
@@ -3006,41 +3011,48 @@ test("reuse mode selects focused-window MRU, allows pinned tabs and skips audibl
   assert.equal(global.url, web.conversationUrl("72", agent));
 });
 
-test("reuse mode prefers the active DataAgent tab, then falls back to global MRU across windows", async () => {
+test("reuse mode prefers the active DataAgent tab in the focused window", async () => {
   const recentKey = "tp-web-recent-da-tabs-v1";
   const app = worker({
     local: { [ui.keys.openMode]: "reuse" },
-    session: { [recentKey]: { focusedWindowId: 1, global: [10, 9], windows: { "1": [9], "2": [10] } } }
+    session: { [recentKey]: { focusedWindowId: 1, global: [9], windows: { "1": [9] } } }
   });
   await app.deliver(report(now, row()));
   const active = app.tabs[0];
-  active.url = web.conversationUrl("80", agent);
   const other = { id: 9, windowId: 1, url: web.conversationUrl("81", agent), status: "complete", active: false };
-  const remote = { id: 10, windowId: 2, url: web.conversationUrl("82", agent), status: "complete", active: true };
-  app.tabs.push(other, remote);
-  const first = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
-  assert.equal(first.ok, true);
+  app.tabs.push(other);
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
   assert.equal(active.url, web.conversationUrl(id, agent));
   assert.equal(other.url, web.conversationUrl("81", agent));
-  assert.equal(remote.url, web.conversationUrl("82", agent));
+});
 
-  // A focused window without a usable DataAgent tab falls back to global MRU.
+test("reuse mode falls back to global MRU when the focused window has no safe DataAgent tab", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1", jumpKey = "tp-web-jump-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: {
+      [recentKey]: { focusedWindowId: 1, global: [7, 9, 10], windows: { "1": [7, 9], "2": [10] } },
+      [jumpKey]: { "7": { cid: "80", token: "pending-visit" } }
+    }
+  });
+  await app.deliver(report(now, row()));
   app.tabs[0].active = false;
-  app.tabs[0].discarded = true;
-  other.discarded = true;
-  app.tabs.push({ id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true });
-  app.setFocusedWindow(1);
-  const packet = report(now + 5_000, row(now + 1_000));
-  const otherId = "43";
-  packet.conversations.push({ ...row(now + 1_000), id: otherId, name: "跨窗口回退" });
-  packet.queues[otherId] = { sessionState: "IDLE", pending: [] };
-  packet.queueAt[otherId] = packet.at;
-  packet.lastMessages[otherId] = message(old, packet.at, "history-43");
-  await app.deliver(packet);
-  const otherTask = app.local.data[web.keys.state].tasks[otherId];
-  const second = await app.send({ kind: "tp.open", id: otherId, revision: rules.revision(otherTask) });
-  assert.equal(second.ok, true);
-  assert.equal(remote.url, web.conversationUrl(otherId, agent));
+  const staleLocal = { id: 9, windowId: 1, url: web.conversationUrl("81", agent),
+    status: "complete", active: false, discarded: true };
+  const remote = { id: 10, windowId: 2, url: web.conversationUrl("82", agent),
+    status: "complete", active: true };
+  app.tabs.push(staleLocal, remote,
+    { id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true });
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(remote.url, web.conversationUrl(id, agent));
+  assert.equal(staleLocal.url, web.conversationUrl("81", agent));
+  assert.equal(app.session.data[jumpKey]["7"].token, "pending-visit");
 });
 
 test("reuse mode skips a tab with a pending jump guard and falls back to the next safe candidate", async () => {
