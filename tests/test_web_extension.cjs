@@ -3114,3 +3114,29 @@ test("recent DataAgent tab order persists in session storage and is rebuilt from
   assert.equal(rebuilt.tabs.find(tab => tab.id === 10).url, web.conversationUrl(id, agent));
   assert.equal(rebuilt.tabs.length, 4);
 });
+
+
+test("reuse mode waits for an already-opening target tab instead of creating a duplicate", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const target = { id: 9, windowId: 1, url: web.conversationUrl("70", agent), pendingUrl: web.conversationUrl(id, agent),
+    status: "loading", active: false };
+  const recent = { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: true };
+  app.tabs.push(target, recent);
+  const before = app.tabs.length;
+  const landing = setTimeout(() => {
+    target.url = target.pendingUrl;
+    delete target.pendingUrl;
+    target.status = "complete";
+    for (const listener of app.chrome.tabs.onUpdated.listeners)
+      listener(target.id, { status: "complete", url: target.url }, structuredClone(target));
+  }, 10);
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  clearTimeout(landing);
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(target.url, web.conversationUrl(id, agent));
+  assert.equal(target.active, true);
+  assert.equal(recent.url, web.conversationUrl("71", agent));
+});

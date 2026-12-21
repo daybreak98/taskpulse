@@ -187,7 +187,7 @@ async function trial() {
     const compact = page.locator(root + " .compact");
     const panel = page.locator(root + " .panel");
     const horizontal = panel.locator(".horizontal");
-    await compact.locator("[data-filter='running']").filter({ hasText: /^1$/ }).waitFor({ timeout: 16_000 });
+    await compact.locator("[data-filter='running']").locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 16_000 });
     // Assert the production shadow stylesheet, including every count and
     // selection combination, without changing live task state.
     const readPalette = counter => counter.locator(".number").evaluateAll(nodes => nodes.map(node => {
@@ -400,7 +400,7 @@ async function trial() {
     }
     const firstRelease = fixture.releaseReply(900);
     const attention = horizontal.locator("[data-filter='attention']");
-    await attention.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await attention.locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.deepEqual((await readPalette(horizontal)).map(p => p.base),
       [palette.zero[0].base, palette.active[1].base, palette.zero[2].base]);
     console.log("Active reply end-to-end latency ms:", Date.now() - firstRelease);
@@ -441,7 +441,7 @@ async function trial() {
     console.log("Native toast close is large, does not navigate or mark read, and allows the next reply");
 
     await toast.click();
-    await attention.filter({ hasText: /^0$/ }).waitFor({ timeout: 8_000 });
+    await attention.locator(".number-value").filter({ hasText: /^0$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), existing);
     assert.equal(context.pages().length, 2);
@@ -535,6 +535,8 @@ async function trial() {
     assert.equal(await options.locator("#symbol-running").inputValue(),"😀😀");
     await options.locator("#symbols-reset").click();
     await waitStoredSymbol("▶");
+    for(let i=0;i<40 && await horizontal.locator(".number-symbol").first().textContent()!=="▶";i++)
+      await new Promise(resolve=>setTimeout(resolve,50));
     assert.equal(await horizontal.locator(".number-symbol").first().textContent(),"▶");
     async function waitOpenMode(expected) {
       for (let i=0;i<40;i++) {
@@ -656,7 +658,7 @@ async function trial() {
     await external2.bringToFront();
     const resumedFrame = await waitFrame(external2, "panel");
     const resumedCounter = resumedFrame.locator(root + " .panel .horizontal");
-    await resumedCounter.locator("[data-filter='running']").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await resumedCounter.locator("[data-filter='running']").locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await opacityOf(resumedCounter), "1", "new work restores full opacity");
     // Exercise the actual right-click menu in the isolated ordinary-page panel.
     const reminderPanel = resumedFrame.locator(root + " .panel");
@@ -755,7 +757,7 @@ async function trial() {
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + continuityStamp &&
       s.tasks["11"].pending && s.tasks["11"].status === "attention", "continuity unread reply");
-    await yellow.filter({ hasText: /^1$/ }).waitFor();
+    await yellow.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await yellow.click();
     await continuityPanel.locator("[data-cid='11']").waitFor({ state: "visible" });
     fixture.setListFault(true);
@@ -768,7 +770,7 @@ async function trial() {
       s?.tasks["11"]?.pending && s.tasks["11"].queueError,
       "list recovered while the conversation queue remains unavailable");
     assert.equal(partialRecovery.tasks["11"].replyKey, "message.m" + continuityStamp);
-    await yellow.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await yellow.locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await continuityGroup.locator(".group-open").textContent(), "1");
     console.log("Partial list recovery keeps the previously verified yellow reply visible");
     fixture.setQueueFault(false);
@@ -780,7 +782,7 @@ async function trial() {
     const uncertainUnread = await waitState(s => s?.tasks["11"]?.queueError &&
       s.tasks["11"].pending, "second outage for same unread");
     assert.equal(uncertainUnread.tasks["11"].replyKey, "message.m" + continuityStamp);
-    await yellow.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await yellow.locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await continuityGroup.locator(".group-open").textContent(), "1");
     assert.equal(await continuityGroup.getAttribute("aria-expanded"), "true");
     assert.equal(await continuityPanel.locator(".task-open").count(), 1);
@@ -799,7 +801,7 @@ async function trial() {
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + redStamp &&
       s.tasks["11"].pending && s.tasks["11"].status === "stuck" && !s.tasks["11"].runAt,
       "completed failed reply");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await red.click();
     await continuityPanel.locator(".row.stuck [data-cid='11']").waitFor();
     assert.equal(await continuityPanel.locator(".row.stuck .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
@@ -807,7 +809,7 @@ async function trial() {
     fixture.setQueueFault(true);
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.queueError && s.tasks["11"].pending, "red row temporary queue fault");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await continuityPanel.locator(".row.stuck [data-cid='11']").click();
     await waitState(s => s?.tasks["11"]?.pending, "red reply remains pending until recovery");
     // Wait for the actual landing and its durable deferred guard before
@@ -868,7 +870,7 @@ async function trial() {
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + deniedStamp &&
       s.tasks["11"].pending && s.tasks["11"].status === "stuck", "reply before per-conversation denial");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     fixture.setListRegression(true);
     fixture.setQueueDenied(true);
     await nudgePrimary();
@@ -882,14 +884,14 @@ async function trial() {
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.pending && !s.tasks["11"].accessDeniedAt &&
       !s.tasks["11"].listUncertain, "per-conversation access restored with fresh queue evidence");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await continuityPanel.locator(".row.stuck [data-cid='11']").click();
     await waitState(s => s?.tasks["11"]?.pending === false, "red reply acknowledged after access recovery");
 
     await created.bringToFront();
     // User-intent parity: automatic zero-match groups remain collapsed;
     // explicit expansion reveals all rows, dimming only nonmatches.
-    await red.filter({ hasText: /^0$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^0$/ }).waitFor();
     if (await continuityGroup.getAttribute("aria-expanded") === "true") await continuityGroup.click();
     assert.equal(await continuityPanel.locator(".task-open").count(), 0);
     await continuityGroup.click();

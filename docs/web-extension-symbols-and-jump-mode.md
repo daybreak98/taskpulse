@@ -1,8 +1,8 @@
-# TaskPulse 网页版扩展：状态符号 / 一键清理进展 + 复用标签页跳转模式需求
+# TaskPulse 网页版扩展：状态符号 / 一键清理 / 复用标签页跳转实现
 
-> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-21.1`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`（共 10 条）。
+> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-21.1`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
 
-## 1. 本轮已完成（第 9、10 条补丁，v2.2.3 / v2.2.4）
+## 1. 状态符号与一键清理（v2.2.3 / v2.2.4，基线功能）
 
 ### 1.1 胶囊状态符号（已实现）
 
@@ -12,7 +12,7 @@
   - 符号显示在胶囊每个数字的上方（紧凑竖排胶囊 `28×96` 与面板头部横向胶囊 `96×28` 都显示），颜色仍分别对应 蓝=思考中（running）、黄=待回复（attention）、红=阻塞（stuck）。
   - 「显示设置」页新增「状态符号」区块：开关 + 三个颜色各自的符号输入框（最多 2 个 Unicode grapheme cluster、去空白与控制字符、**留空表示该颜色不显示符号**）+ 颜色预览块 + 「恢复默认符号」；输入 300ms 防抖保存，`chrome.storage.onChanged` 同步到所有页面。
   - 相关文件：`ui-rules.js`（`keys.symbols`、`symbols()`、`symbolDefaults`）、`capsule.js`（`.number-symbol` 渲染 + storage 监听）、`capsule.css`、`options.html / options.js / options.css`。
-- **当前尺寸（v2.2.4 放大后）**：符号字号 11px / 字重 700 / 不透明度 .95；开符号时数字 14px；符号不裁切。
+- **当前尺寸（v2.2.5 延续）**：符号字号 11px / 字重 650 / 不透明度 .96；开符号时数字 14px；符号不裁切。
 
 ### 1.2 一键清理（小刷子）（已实现）
 
