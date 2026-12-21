@@ -538,13 +538,10 @@ async function trial() {
     await waitStoredSymbol("▶");
     // openOptionsPage may reuse its caller tab; verify storage propagation on
     // the other still-open DataAgent page rather than retaining that page handle.
-    await other.bringToFront();
-    await other.locator(root + " .compact").hover();
-    const otherPanel = other.locator(root + " .panel");
-    await otherPanel.waitFor({ state: "visible" });
-    for(let i=0;i<40 && await otherPanel.locator(".number-symbol").first().textContent()!=="▶";i++)
+    const otherSymbol = other.locator(root + " .compact .number-symbol").first();
+    for(let i=0;i<40 && await otherSymbol.textContent()!=="▶";i++)
       await new Promise(resolve=>setTimeout(resolve,50));
-    assert.equal(await otherPanel.locator(".number-symbol").first().textContent(),"▶");
+    assert.equal(await otherSymbol.textContent(),"▶");
     async function waitOpenMode(expected) {
       for (let i=0;i<40;i++) {
         const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]);
