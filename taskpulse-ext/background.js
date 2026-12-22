@@ -1365,6 +1365,9 @@ chrome.tabs.onRemoved.addListener(id => {
 });
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   focusEpoch++;
+  // tabs.update(active: true) also emits this event. A notice-driven focus
+  // cannot serve as an independent user visit to a newer deferred reply.
+  const jumpActivation = opening.has(jumpTabs.get(tabId)?.cid);
   surfaces.activate(tabId);
   void chrome.tabs.get(tabId).then(tab => rememberRecentDaTab(tab)).catch(info);
   // 切回 DataAgent 标签 = 用户在用它
@@ -1375,8 +1378,10 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   void (async () => {
     await jumpReady;
     const activeGuard = jumpTabs.get(tabId);
-    if (activeGuard?.deferredRead) {
-      await rebindDeferredRead(tabId, activeGuard, await getState(), Date.now());
+    if (activeGuard?.deferredRead && !jumpActivation && !opening.has(activeGuard.cid)) {
+      const state = await getState();
+      if (jumpTabs.get(tabId) === activeGuard && !opening.has(activeGuard.cid))
+        await rebindDeferredRead(tabId, activeGuard, state, Date.now());
     }
     // A genuine switch away releases the previous tab's versioned protection.
     for (const id of [...jumpTabs.keys()]) {

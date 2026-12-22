@@ -1,6 +1,6 @@
 # TaskPulse 网页版扩展：状态符号 / 一键清理 / 复用标签页跳转实现
 
-> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-21.1`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
+> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.1`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
 
 ## 1. 状态符号与一键清理（v2.2.3 / v2.2.4，基线功能）
 
@@ -12,13 +12,13 @@
   - 符号显示在胶囊每个数字的上方（紧凑竖排胶囊 `28×96` 与面板头部横向胶囊 `96×28` 都显示），颜色仍分别对应 蓝=思考中（running）、黄=待回复（attention）、红=阻塞（stuck）。
   - 「显示设置」页新增「状态符号」区块：开关 + 三个颜色各自的符号输入框（最多 2 个 Unicode grapheme cluster、去空白与控制字符、**留空表示该颜色不显示符号**）+ 颜色预览块 + 「恢复默认符号」；输入 300ms 防抖保存，`chrome.storage.onChanged` 同步到所有页面。
   - 相关文件：`ui-rules.js`（`keys.symbols`、`symbols()`、`symbolDefaults`）、`capsule.js`（`.number-symbol` 渲染 + storage 监听）、`capsule.css`、`options.html / options.js / options.css`。
-- **当前尺寸（v2.2.5 延续）**：符号字号 11px / 字重 650 / 不透明度 .96；开符号时数字 14px；符号不裁切。
+- **当前尺寸（v2.2.5 延续）**：默认符号使用 11px 圆角 SVG，设置页预览使用相同路径。自定义符号字号 11px / 字重 650 / 不透明度 .96；开符号时数字 14px；符号不裁切。
 
 ### 1.2 一键清理（小刷子）（已实现）
 
 - **需求**：业务方反馈需要一键清理功能——在面板下方（位于 WEB 右侧）增加一个小刷子，点击后清空当前小窗列表里的 agent 对话记录，**不实际关闭标签页**。
 - **行为**：
-  - 面板 footer 新增 `.brush` 按钮（SVG 小刷子，16px 图标 / 20px 点击区；v2.2.4 由 12px/16px 放大），位于「显示设置」左侧；列表为空时置灰。
+  - 面板 footer 新增 `.brush` 按钮（SVG 小刷子，16px 图标 / 20px 点击区；v2.2.4 由 12px/16px 放大），位于「显示设置」左侧；悬停和无障碍名称同时给出当前视图名称与待清理条数。颜色筛选与折叠不缩小清理范围，列表为空时置灰。
   - 点击后 capsule 取当前列表视图（遵循 DA / TAB 分组模式，TAB 模式仅包含有标签映射的会话）下每条会话的 `{id, displayVersion}`，发送 `tp.clear`。
   - `background.js` 新增 `dismissTasks(items)`：逐条校验 `displayVersion`、`taskAccessible`、`listedAt === state.listAt`、`preferenceVisible`；与逐行 dismiss 同一套语义（已确认的待回复会同时 `acknowledge` 并清理通知；待确认会话只移出展示不推进已读水位）；**运行中 / 待回复的会话也允许被一键移出**（逐行 dismiss 仍保留原有 `canDismiss` 保护），有新回复或新活动时会重新出现；上限 400 条；不触碰任何 `chrome.tabs`。
   - 消息通道：原生页面 / 侧边栏 / 全网页胶囊 iframe（需要 surface token 校验）三条路径均已接入。
@@ -59,16 +59,27 @@
 - 带有 jumpTabs 保护（尤其 deferredRead）的标签跳过，避免覆盖尚未完成的回复版本保护。
 - 当前采集 leader 可以复用；整页导航期间允许出现短暂采集空窗，沿用 tabs.onUpdated → refreshLeader → tp.ready 重新选举。
 - 设置页明确提示：复用模式会整页导航，未发送草稿与滚动位置可能丢失。
-- 没有安全候选或导航在开始前失败时回退新建；若目标已经开始加载，则保持提醒可重试，避免重复开出第二个目标标签。
+- 没有安全候选或导航在开始前失败时回退新建；若已有目标聚焦失败、导航已被接受或目标正在加载，保留重试机会。重定向、焦点丢失时也不重复新开。
 
 ### 2.4 与现有跳转及已读机制
 所有入口（列表行、网页提示条、系统通知、侧栏）仍然统一进入 openTask → focusConversation。
 - 前端只提交会话 ID、回复 revision 与意图；目标 URL 由后台 conversationUrl 生成。
 - 在 tabs.update 前先持久化新的 jumpTabs guard；复用落地仍使用 waitForLanding。
 - 落地后重新核验实际前台 Tab、会话、agent、回复 revision、账号可访问性与 guard token。
-- acknowledge、deferredRead、opening、navigationLane 原样保留；失败、失焦或版本过期不会推进已读水位。
+- 保留 acknowledge、deferredRead、opening、navigationLane。已接受的导航在 pendingUrl 阶段保持版本保护，程序触发的标签激活不将旧回复的延迟已读重新绑定到新回复。
 
 ### 2.5 测试与验收
 - VM worker 回归覆盖默认 newtab、已打开目标优先、当前窗口活动标签优先、窗口 MRU、跨窗口全局 MRU、pinned 允许、audible 跳过、jump guard 跳过、无候选回退、session 重启恢复。
 - 独立 headless Chromium profile 覆盖实际设置项、单 DataAgent 标签连续切换两个会话、复用采集 leader 后重新选举、已有目标会话优先。
 - 不操作用户前台浏览器，不读取草稿或页面正文，不新增权限。
+
+## 3. 续接检查点（2026-12-22）
+
+[PR #20](https://github.com/daybreak98/taskpulse/pull/20) 从 `3fea58b` 继续，保留默认新开、可选复用、单采集者、按回复版本确认和原有请求预算。仅调整独立扩展及其测试、说明。
+
+- `50985ba` 区分 Esc 收起与面板「×」持久隐藏。全网页隐藏时移除嵌入框，设置页或工具栏消息可恢复。提醒条「×」仅关闭当次提醒。
+- `9a2e207` 共用矢量图标。复用测试按每次跳转分别核对原标签 ID、新页面 ID、新采集租约、实际列表请求和新快照。
+- `fb9a7c5` 修复已有目标聚焦失败、复用后重定向引起的重复开页，以及旧通知在等待跳转时误读新回复的风险。
+- `304b2a8` 修正吸顶后只有鼠标移动、缺少进入事件时无法展开的问题。小刷子显示真实范围与数量。[该提交的隔离 Chromium 测试通过](https://github.com/daybreak98/taskpulse/actions/runs/51038362950/job/157579896668)，覆盖单标签两次复用、分组清理、浮层恢复、账号隔离和限流交接。
+- 本次收尾补充程序激活与真实访问的区分。曾复现点击 A 的旧提醒后，标签激活把 A 的延迟已读转给 B。修复后 B 保留未读，用户主动切回可正常确认。Node 回归 145 项通过，含四个入口的两种模式及 30 分钟待机恢复。相同 24 个冷会话模拟在预热后计时 10 分钟，续接前后均为 116 次请求。
+- [最新提交的检查结果](https://github.com/daybreak98/taskpulse/pull/20/checks)以对应提交的两个任务为准。浏览器用例只连接本地模拟服务。合并或发布前仍需在已登录的 DataAgent 环境检查草稿、滚动位置和实际浏览器工具栏交互。

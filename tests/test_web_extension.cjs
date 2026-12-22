@@ -3261,3 +3261,95 @@ test("reuse of a stale notification keeps the newer reply unread through delayed
   assert.equal(currentTask(app).pending, true);
   assert.notEqual(currentTask(app).readRevision, exactRevision(app));
 });
+
+test("focusing an earlier deferred notice must not rebind it to the newer reply via onActivated", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  const { target, revision } = await landRedReplyForVisit(app);
+  await markVisitedAndSwitchAway(app, target);
+  await app.deliver(replyReport(now + 15000, now + 14000, "B"));
+  const update = app.chrome.tabs.update;
+  app.chrome.tabs.update = async (tabId, props) => {
+    const tab = await update(tabId, props);
+    if (props.active) await app.activate(tabId);
+    return tab;
+  };
+  const replay = await app.send({ kind: "tp.open", id, revision, intent: "notice" });
+  assert.equal(replay.ok, true);
+  await app.deliver(replyReport(now + 20000, now + 14000, "B"));
+  assert.equal(currentTask(app).pending, true);
+  assert.equal(app.session.data["tp-web-jump-tabs-v1"]["9"].revision, revision);
+  assert.ok([...app.notices.keys()].some(key => key.endsWith("message.B")));
+  await app.activate(7);
+  await app.activate(9);
+  await until(() => currentTask(app).pending === false, "genuine reactivation should read B");
+});
+
+test("a rejected reuse that never starts navigation still falls back to a guarded new tab", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const update = app.chrome.tabs.update;
+  app.chrome.tabs.update = async (tabId, props) => props.url ? null : update(tabId, props);
+  assert.equal((await app.send({ kind: "tp.open", id, revision: exactRevision(app) })).ok, true);
+  assert.equal(app.tabs.length, 2);
+  assert.equal(app.tabs[0].url, web.page);
+  assert.equal(app.tabs[1].url, web.conversationUrl(id, agent));
+  assert.equal(currentTask(app).pending, false);
+});
+
+test("a 30-minute idle collector stays silent until shared activity wakes it", async () => {
+  const app = await lowLoadCollector({ rows: quietRows(3) });
+  try {
+    await app.advance(30 * 60_000);
+    const before = app.requests.length;
+    assert.equal(app.reports.at(-1).paused, true);
+    await app.advance(10 * 60_000, 60_000);
+    assert.equal(app.requests.length, before);
+    app.nudge("42");
+    await until(() => app.requests.slice(before).some(r => r.path.endsWith("/list")),
+      "shared activity should immediately fetch a fresh list");
+    // The nudge shares a fake timestamp with the last idle report. Advance
+    // the simulated clock through one normal reporting interval.
+    await app.advance(web.timing.report, web.timing.tick);
+    assert.equal(app.reports.at(-1).paused, false);
+  } finally { app.close(); }
+});
+
+test("rows, isolated toasts, the side panel and system notices share both open modes and exact read semantics", async () => {
+  for (const mode of ["newtab", "reuse"]) {
+    for (const entry of ["row", "toast", "side", "notification"]) {
+      const app = worker({ local: { [ui.keys.openMode]: mode, [ui.keys.enabled]: true } });
+      await app.deliver(report(now, row()));
+      await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+      const revision = exactRevision(app), original = app.tabs[0];
+      const msg = { kind: "tp.open", id, revision, intent: entry === "toast" ? "notice" : "row" };
+      let sender = app.sender;
+      if (entry === "toast") {
+        app.chrome.permissions = { contains: async () => true };
+        const tab = { id: 9, windowId: 1, url: "https://example.com/work", status: "complete", active: true };
+        original.active = false;
+        app.tabs.push(tab);
+        const registration = await app.send({ kind: "tp.surface.register" },
+          { id: "unit", frameId: 0, tab, url: tab.url });
+        assert.equal(registration.ok, true);
+        sender = { id: "unit", frameId: 3, tab, url: "surface.html" };
+        assert.equal((await app.send({ ...msg, token: "expired" }, sender)).surfaceInvalid, true);
+        msg.token = registration.token;
+      } else if (entry === "side") {
+        sender = { id: "unit", frameId: 0, url: "sidepanel.html" };
+      }
+      const count = app.tabs.length;
+      if (entry === "notification") {
+        app.chrome.notifications.onClicked.listeners[0]("tp-reply:" + revision);
+        await until(() => currentTask(app).pending === false && app.notices.size === 0);
+      } else {
+        assert.equal((await app.send(msg, sender)).ok, true, entry + "/" + mode);
+      }
+      assert.equal(app.tabs.length, count + Number(mode === "newtab"));
+      assert.equal(original.url, mode === "reuse" ? web.conversationUrl(id, agent) : web.page);
+      assert.equal(app.tabs.find(tab => tab.active).url, web.conversationUrl(id, agent));
+      assert.equal(currentTask(app).readRevision, revision);
+      assert.equal(app.notices.size, 0);
+    }
+  }
+});
