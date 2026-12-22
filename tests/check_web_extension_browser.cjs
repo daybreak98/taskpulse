@@ -641,8 +641,9 @@ async function trial() {
     }
     assert.equal(dockPosition?.edge, "top", JSON.stringify(dockPosition));
     assert.equal((await panel2.boundingBox()).y, 8);
-    // Collapse at the new dock and verify the standalone rotated pill.
-    await panel2.locator(".close").click();
+    // Escape collapses even a pinned panel. The close button hides both surfaces.
+    await panel2.locator(".pin").press("Escape");
+    await panel2.waitFor({ state: "hidden" });
     await capsule2.waitFor({ state: "visible" });
     const docked = await capsule2.boundingBox();
     assert.equal(docked.width, vertical.height); assert.equal(docked.height, vertical.width); assert.equal(docked.y, 8);
@@ -999,7 +1000,8 @@ async function trial() {
     const boundedPanel = frameAfter.locator(root + " .panel");
     await boundedPanel.waitFor({ state: "visible" });
     await assertFitsContentViewport(recovering, boundedPanel);
-    await boundedPanel.locator(".close").click();
+    await boundedPanel.locator(".pin").press("Escape");
+    await boundedPanel.waitFor({ state: "hidden" });
     const boundedCompact = frameAfter.locator(root + " .compact");
     await boundedCompact.waitFor({ state: "visible" });
     const bounds = await assertFitsContentViewport(recovering, boundedCompact);
@@ -1053,6 +1055,48 @@ async function trial() {
     await asyncRecovering.close();
     await worker.evaluate(value => chrome.scripting.registerContentScripts(value), registrations);
     console.log("New-tab completion, bounded failed-register/frame recovery, detached-host repair and isolated scrollbar geometry passed");
+    await external2.bringToFront();
+    const closingFrame = await waitFrame(external2, "panel");
+    const closingPanel = closingFrame.locator(root + " .panel");
+    await closingPanel.waitFor({ state: "visible" });
+    const previousBox = await closingPanel.boundingBox();
+    await closingPanel.locator(".close").click();
+    await external2.locator("#taskpulse-global-host").waitFor({ state: "detached", timeout: 4000 });
+    const readHidden = () => worker.evaluate(async () => (await chrome.storage.local.get("tp-web-hidden"))["tp-web-hidden"]);
+    assert.equal(await readHidden(), true);
+    assert.equal(await external2.evaluate(({ x, y }) =>
+      document.elementFromPoint(x + 20, y + 15)?.id === "taskpulse-global-host", previousBox), false);
+    await external2.reload();
+    await external2.bringToFront();
+    const hostMessage = kind => worker.evaluate(async kind => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      return chrome.tabs.sendMessage(tab.id, { kind }, { frameId: 0 }).catch(() => null);
+    }, kind);
+    let hiddenProbe;
+    for (let i = 0; i < 50; i++) {
+      hiddenProbe = await hostMessage("tp.surface-probe");
+      if (hiddenProbe?.hidden) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(hiddenProbe, { ok: false, installed: true, hidden: true });
+    assert.equal(await readHidden(), true);
+    assert.equal(await external2.locator("#taskpulse-global-host").count(), 0);
+    // Exercise the toolbar's real content-script message in headless Chrome.
+    assert.equal((await hostMessage("tp.surface-open"))?.ok, true);
+    const reopenedFrame = await waitFrame(external2, "panel");
+    await reopenedFrame.locator(root + " .panel").waitFor({ state: "visible" });
+    assert.equal(await readHidden(), false);
+    await reopenedFrame.locator(root + " .close").click();
+    await external2.locator("#taskpulse-global-host").waitFor({ state: "detached" });
+    assert.equal(await readHidden(), true);
+    await options.bringToFront();
+    await options.locator("#show").click();
+    await options.locator("#status").filter({ hasText: "已恢复显示" }).waitFor();
+    assert.equal(await readHidden(), false);
+    await external2.bringToFront();
+    const restoredFrame = await waitFrame(external2, "panel");
+    await restoredFrame.locator(root + " .compact").waitFor({ state: "visible" });
+    console.log("Global close releases page input, survives reload and restores via toolbar message and Settings");
     await options.bringToFront();
     await options.locator("#global").click();
     await options.locator("#global").filter({ hasText: "启用全网页显示" }).waitFor();

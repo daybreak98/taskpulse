@@ -567,7 +567,8 @@
   function render() {
     if (native && !document.hidden && web.conversationPage(location.href) && !host.isConnected)
       document.documentElement.append(host);
-    host.hidden = hiddenFlag || (native && !web.conversationPage(location.href));
+    // The explicitly opened browser side panel is independent of the floating overlay.
+    host.hidden = (!side && hiddenFlag) || (native && !web.conversationPage(location.href));
     if (toastOnly) { reconcileSticky(); layoutSurface(); return; }
     if (document.hidden || host.hidden) {
       if (panelClock !== null) { clearInterval(panelClock); panelClock = null; }
