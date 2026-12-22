@@ -247,6 +247,25 @@ async function trial() {
     const opacityOf = counter => counter.evaluate(el => getComputedStyle(el).opacity);
     assert.equal(await opacityOf(compact), "1", "active counter must retain full opacity");
     const vertical = await compact.boundingBox();
+    async function checkTransport(counter) {
+      const icons = await counter.locator(".number-symbol svg").evaluateAll(nodes => nodes.map(icon => {
+        const rect = icon.getBoundingClientRect();
+        const button = icon.closest("button");
+        const bounds = button.getBoundingClientRect();
+        const value = button.querySelector(".number-value").getBoundingClientRect();
+        return {
+          glyph: icon.textContent, path: icon.querySelector("path").getAttribute("d"),
+          fits: rect.width === 11 && rect.height === 11 && rect.x >= bounds.x && rect.right <= bounds.right &&
+            rect.y >= bounds.y && rect.bottom <= value.top && value.bottom <= bounds.bottom &&
+            Math.abs(rect.x + rect.width / 2 - bounds.x - bounds.width / 2) < 1
+        };
+      }));
+      assert.deepEqual(icons.map(icon => icon.glyph), ["▶", "Ⅱ", "■"]);
+      assert.equal(new Set(icons.map(icon => icon.path)).size, 3);
+      assert.ok(icons.every(icon => icon.fits), JSON.stringify(icons));
+      return icons.map(icon => icon.path);
+    }
+    const transport = await checkTransport(compact);
     assert.deepEqual(vertical, { x: 1372, y: 22, width: 28, height: 96 });
     const pillFont = await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize);
     assert.equal(pillFont, "14px"); // symbols occupy the line above the count
@@ -291,6 +310,7 @@ async function trial() {
     assert.equal(await horizontal.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     assert.deepEqual(await readPalette(horizontal), await readPalette(compact));
     assert.deepEqual(await horizontal.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
+    assert.deepEqual(await checkTransport(horizontal), transport);
     assert.deepEqual(await compact.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
@@ -308,6 +328,7 @@ async function trial() {
       await new Promise(r => setTimeout(r, 50));
     const top = await compact.boundingBox();
     assert.equal(top.width, vertical.height); assert.equal(top.height, vertical.width); assert.equal(top.y, 8);
+    assert.deepEqual(await checkTransport(compact), transport);
     assert.equal(await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     await compact.hover();
     await panel.waitFor({ state: "visible" });
@@ -534,14 +555,21 @@ async function trial() {
     }
     await waitStoredSymbol("😀😀");
     assert.equal(await options.locator("#symbol-running").inputValue(),"😀😀");
+    assert.equal(await options.locator("#chip-running").textContent(), "😀😀");
+    assert.equal(await options.locator("#chip-running svg").count(), 0);
+    const liveCounter = other.locator(root + " .panel .horizontal");
+    await other.bringToFront();
+    await liveCounter.locator(".number-symbol").filter({ hasText: "😀😀" }).waitFor();
+    await options.bringToFront();
     await options.locator("#symbols-reset").click();
     await waitStoredSymbol("▶");
-    // openOptionsPage may reuse its caller tab; verify storage propagation on
-    // the other still-open DataAgent page rather than retaining that page handle.
-    const otherSymbol = other.locator(root + " .compact .number-symbol").first();
-    for(let i=0;i<40 && await otherSymbol.textContent()!=="▶";i++)
-      await new Promise(resolve=>setTimeout(resolve,50));
-    assert.equal(await otherSymbol.textContent(),"▶");
+    assert.deepEqual(await options.locator(".chip svg path").evaluateAll(paths =>
+      paths.map(path => path.getAttribute("d"))), transport);
+    await other.bringToFront();
+    await liveCounter.locator("[data-filter='running'] svg").waitFor();
+    assert.deepEqual(await checkTransport(liveCounter), transport);
+    await options.bringToFront();
+    console.log("Vector status icons fit both capsule orientations and sync custom text and reset across tabs");
     async function waitOpenMode(expected) {
       for (let i=0;i<40;i++) {
         const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]);
@@ -642,12 +670,16 @@ async function trial() {
     assert.equal(dockPosition?.edge, "top", JSON.stringify(dockPosition));
     assert.equal((await panel2.boundingBox()).y, 8);
     // Escape collapses even a pinned panel. The close button hides both surfaces.
+    await external2.mouse.move(300, 400);
     await panel2.locator(".pin").press("Escape");
     await panel2.waitFor({ state: "hidden" });
     await capsule2.waitFor({ state: "visible" });
+    // The outer iframe applies the new hit area asynchronously after the
+    // inner capsule has changed size. Enter only once they agree.
+    await frame2.waitForFunction(() => innerWidth === 96 && innerHeight === 28);
     const docked = await capsule2.boundingBox();
     assert.equal(docked.width, vertical.height); assert.equal(docked.height, vertical.width); assert.equal(docked.y, 8);
-    await capsule2.hover();
+    await external2.mouse.move(docked.x + docked.width / 2, docked.y + docked.height / 2, { steps: 8 });
     await panel2.waitFor({ state: "visible" });
     await panel2.locator(".pin").click();
     await worker.evaluate(value => chrome.storage.local.set({ "tp-web-position": value }), position);
@@ -1002,6 +1034,7 @@ async function trial() {
     await assertFitsContentViewport(recovering, boundedPanel);
     await boundedPanel.locator(".pin").press("Escape");
     await boundedPanel.waitFor({ state: "hidden" });
+    await frameAfter.waitForFunction(() => innerWidth === 28 && innerHeight === 96);
     const boundedCompact = frameAfter.locator(root + " .compact");
     await boundedCompact.waitFor({ state: "visible" });
     const bounds = await assertFitsContentViewport(recovering, boundedCompact);
@@ -1238,15 +1271,23 @@ async function trialReuse() {
     await page.waitForURL(/conversationId=12/, {timeout:15_000});
     assert.equal(context.pages().filter(p => p.url().includes("/ai/data-agent")).length,before,
       "reuse mode must keep the DataAgent tab count stable");
-    let elected;
-    for(let i=0;i<100;i++){
-      elected=await readLeader();
-      if(elected?.tabId===originalLeader.tabId && elected.pageId!==originalLeader.pageId) break;
-      await new Promise(resolve=>setTimeout(resolve,100));
+    async function verifyCollector(previous, cid) {
+      let elected;
+      const ownsNewLease = () => elected?.tabId === previous.tabId && !!elected.pageId &&
+        elected.pageId !== previous.pageId && !!elected.lease && elected.lease !== previous.lease;
+      const collected = () => fixture.requests.some(r => r.path.endsWith("/list") &&
+        r.from && new URL(r.from).searchParams.get("conversationId") === cid);
+      for (let i = 0; i < 100; i++) {
+        elected = await readLeader();
+        if (ownsNewLease() && collected()) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.ok(ownsNewLease(), "missing new collector lease for " + cid);
+      assert.ok(collected(), "missing list request from new document " + cid);
+      await waitState(s => s && !s.sourceUnavailable && s.listAt >= elected.since, "fresh list after reuse");
+      return elected;
     }
-    assert.equal(elected?.tabId,originalLeader.tabId,"reused collector tab was not re-elected");
-    assert.notEqual(elected?.pageId,originalLeader.pageId,"new document did not receive a fresh page identity");
-    await waitState(s=>s?.tasks["13"]?.messageObservedAt,"collector resumed after reuse navigation");
+    const elected = await verifyCollector(originalLeader, "12");
 
     // Reuse the same tab again for another unopened conversation.
     await compact.hover();
@@ -1254,6 +1295,7 @@ async function trialReuse() {
     if (await group.getAttribute("aria-expanded")==="false") await group.click();
     await panel.locator("[data-cid='13']").click();
     await page.waitForURL(/conversationId=13/,{timeout:15_000});
+    await verifyCollector(elected, "13");
     assert.equal(context.pages().filter(p=>p.url().includes("/ai/data-agent")).length,before);
     console.log("Reuse mode navigated the sole collector tab twice and recovered its leader lease");
 
@@ -1281,7 +1323,14 @@ async function trialReuse() {
   }
 }
 
-trial().then(trialCleanup).then(trialReuse).catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+// Each scenario owns a disposable profile. Preserve failures while collecting
+// results from the other profiles, including the longer continuity checks.
+(async () => {
+  for (const scenario of [trialReuse, trialCleanup, trial]) {
+    try { await scenario(); }
+    catch (error) {
+      console.error(scenario.name, error);
+      process.exitCode = 1;
+    }
+  }
+})();

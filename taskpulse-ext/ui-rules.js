@@ -9,9 +9,35 @@
   };
   const origins = ["http://*/*", "https://*/*"];
   // 胶囊三个颜色的状态符号：默认开启，可按状态自定义（最长 2 个字符，留空表示不显示）。
-  // A restrained transport-control set: play = processing, pause = waiting,
-  // stop = blocked. Monochrome glyphs remain legible at capsule scale.
+  // Keep the stored characters editable. Only matching defaults use the
+  // optical play / pause / stop shapes, independent of OS symbol fonts.
   const symbolDefaults = Object.freeze({ running: "▶", attention: "Ⅱ", stuck: "■" });
+  const symbolPaths = {
+    running: "M2 2.3Q2 .65 3.5 1.48L10.25 5.1Q11.8 6 10.25 6.9L3.5 10.52Q2 11.35 2 9.7Z",
+    attention: "M2 2.5Q2 1.5 3 1.5H4Q5 1.5 5 2.5V9.5Q5 10.5 4 10.5H3Q2 10.5 2 9.5ZM7 2.5Q7 1.5 8 1.5H9Q10 1.5 10 2.5V9.5Q10 10.5 9 10.5H8Q7 10.5 7 9.5Z",
+    stuck: "M3.6 2H8.4Q10 2 10 3.6V8.4Q10 10 8.4 10H3.6Q2 10 2 8.4V3.6Q2 2 3.6 2Z"
+  };
+  function paintSymbol(node, kind, glyph) {
+    if (node.dataset.symbol === glyph) return;
+    node.dataset.symbol = glyph;
+    if (glyph !== symbolDefaults[kind]) {
+      node.textContent = glyph;
+      return;
+    }
+    const element = name => node.ownerDocument.createElementNS("http://www.w3.org/2000/svg", name);
+    const icon = element("svg"), path = element("path"), desc = element("desc");
+    icon.setAttribute("viewBox", "0 0 12 12");
+    icon.setAttribute("width", "1em");
+    icon.setAttribute("height", "1em");
+    icon.setAttribute("display", "block");
+    icon.setAttribute("aria-hidden", "true");
+    icon.setAttribute("focusable", "false");
+    desc.textContent = glyph;
+    path.setAttribute("fill", "currentColor");
+    path.setAttribute("d", symbolPaths[kind]);
+    icon.append(desc, path);
+    node.replaceChildren(icon);
+  }
   const openModeDefaults = "newtab";
   function openMode(value) { return value === "reuse" ? "reuse" : openModeDefaults; }
   function symbols(value) {
@@ -146,5 +172,5 @@
     const platform = clean(task.group) || "未分组";
     return { key: "da:" + platform, name: platform, color: "" };
   }
-  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, symbols, symbolDefaults, openMode, openModeDefaults };
+  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, symbols, symbolDefaults, paintSymbol, openMode, openModeDefaults };
 })();

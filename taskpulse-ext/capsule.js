@@ -593,9 +593,7 @@
       const count = counts[kind];
       const value = view.stale ? "–" : String(count);
       button.querySelector(".number-value").textContent = value;
-      const symbol = button.querySelector(".number-symbol");
-      const glyph = symbols[kind] || "";
-      if (symbol.textContent !== glyph) symbol.textContent = glyph;
+      ui.paintSymbol(button.querySelector(".number-symbol"), kind, symbols[kind]);
       button.setAttribute("aria-pressed", String(filter === kind));
       button.setAttribute("aria-expanded", String(expanded));
       button.classList.toggle("zero", !count || view.stale);

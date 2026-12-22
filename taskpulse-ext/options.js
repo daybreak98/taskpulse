@@ -14,7 +14,7 @@
     symbolsToggle.checked = symbols.enabled;
     for (const kind of symbolKinds) {
       if (document.activeElement !== symbolInputs[kind]) symbolInputs[kind].value = symbols[kind];
-      symbolChips[kind].textContent = symbols[kind];
+      ui.paintSymbol(symbolChips[kind], kind, symbols[kind]);
     }
   }
   function readSymbols() {
@@ -40,13 +40,13 @@
     const input = symbolInputs[kind];
     input.addEventListener("input", () => {
       symbols = readSymbols();
-      symbolChips[kind].textContent = symbols[kind];
+      ui.paintSymbol(symbolChips[kind], kind, symbols[kind]);
       queueSymbolsSave();
     });
     input.addEventListener("blur", () => {
       symbols = readSymbols();
       input.value = symbols[kind];
-      symbolChips[kind].textContent = symbols[kind];
+      ui.paintSymbol(symbolChips[kind], kind, symbols[kind]);
     });
   }
   document.getElementById("symbols-reset").addEventListener("click", () => {

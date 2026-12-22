@@ -62,9 +62,9 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .number-symbol {
   display: none; font-family: "Apple Symbols", "Segoe UI Symbol", "Noto Sans Symbols 2", sans-serif;
   font-style: normal; font-size: 11px; font-weight: 650; line-height: 1;
-  letter-spacing: -.02em; opacity: .96; pointer-events: none;
+  letter-spacing: -.02em; opacity: .96; pointer-events: none; white-space: nowrap;
 }
-.window.symbols .number-symbol { display: block; }
+.window.symbols .number-symbol:not(:empty) { display: block; }
 .window.symbols .number { font-size: 14px; }
 .panel, .toast {
   isolation: isolate; border: 0; border-radius: var(--radius); overflow: hidden;
