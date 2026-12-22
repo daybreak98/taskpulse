@@ -51,7 +51,8 @@ async function forgetJump(tabId, protectOpening = false, expectedToken) {
 // tab. If it may actually have landed, keep the guard until a genuine visit.
 async function abandonJump(tabId, guard, previous) {
   const actual = await chrome.tabs.get(tabId).catch(() => null);
-  if (actual?.active && web.conversationId(actual.url) === guard.cid) return;
+  if (actual?.active && (web.conversationId(actual.url) === guard.cid ||
+      web.conversationId(actual.pendingUrl) === guard.cid)) return;
   if (jumpTabs.get(tabId)?.token !== guard.token) return;
   if (previous) await rememberJump(tabId, previous);
   else await forgetJump(tabId, false, guard.token);
@@ -845,6 +846,7 @@ function waitForLanding(tabId, id) {
 
 async function focusConversation(cid, agentId, revision) {
   const newGuard = () => ({ cid, revision, token: crypto.randomUUID(), at: Date.now() });
+  let triedExisting = false;
   for (const candidate of await pages()) {
     const actual = await chrome.tabs.get(candidate.id).catch(() => null);
     const currentMatch = matchesConversation(actual, cid, agentId);
@@ -863,6 +865,7 @@ async function focusConversation(cid, agentId, revision) {
       continue;
     }
     if (!isReady(target) || !matchesConversation(target, cid, agentId)) continue;
+    triedExisting = true;
     const previous = jumpTabs.get(target.id), guard = newGuard();
     // A deferred-read guard belongs to an earlier exact reply. Preserve it
     // rather than replacing its version fence with a newer navigation.
@@ -881,6 +884,9 @@ async function focusConversation(cid, agentId, revision) {
     }
     await abandonJump(target.id, guard, previous);
   }
+  // A failed focus is not evidence that the conversation is unopened.
+  // Other existing copies were eligible above; keep the notice retryable.
+  if (triedExisting) return null;
 
   const url = web.conversationUrl(cid, agentId);
   if (!url) return null;
@@ -905,21 +911,15 @@ async function focusConversation(cid, agentId, revision) {
             void rememberRecentDaTab(arrived).catch(info);
             return { tabId: actual.id, guard, previous, agentId };
           }
-          const latest = await chrome.tabs.get(actual.id).catch(() => null);
-          const targetInFlight = latest &&
-            (matchesConversation(latest, cid, agentId) ||
-             latest.pendingUrl && matchesConversation({ url: latest.pendingUrl }, cid, agentId));
           await abandonJump(actual.id, guard, previous);
-          // If the target has landed or is still loading in this tab, do not
-          // create a duplicate. Keep the notice retryable until focus succeeds.
-          if (targetInFlight) return null;
+          // Chrome accepted the navigation. A redirect, timeout or lost
+          // focus must not trigger a second navigation in another tab.
+          return null;
         } else {
           await abandonJump(actual.id, guard, previous);
           const latest = await chrome.tabs.get(actual.id).catch(() => null);
-          const targetInFlight = latest &&
-            (matchesConversation(latest, cid, agentId) ||
-             latest.pendingUrl && matchesConversation({ url: latest.pendingUrl }, cid, agentId));
-          if (targetInFlight) return null;
+          if (latest && (latest.url !== actual.url || latest.status === "loading" ||
+              latest.pendingUrl && latest.pendingUrl !== latest.url)) return null;
         }
       }
     }

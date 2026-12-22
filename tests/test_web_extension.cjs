@@ -705,7 +705,7 @@ test("different revisions never reuse a successful navigation result; failed sec
   let focusAttempts = 0;
   app.chrome.tabs.update = async (tabId, properties) => {
     // The hardened path creates an inactive tab and must focus it once.
-    if (!app.tabs.find(tab => tab.id === tabId)?.active && ++focusAttempts === 1) return update(tabId, properties);
+    if (++focusAttempts === 1 && !app.tabs.find(tab => tab.id === tabId)?.active) return update(tabId, properties);
     throw new Error("second focus failed");
   };
   const first = app.send({ kind: "tp.open", id, revision: a.slice("tp-reply:".length) });
@@ -713,8 +713,9 @@ test("different revisions never reuse a successful navigation result; failed sec
   app.chrome.notifications.onClicked.listeners[0](b);
   release();
   assert.equal((await first).ok, true);
-  await until(() => attempts === 2, "second navigation was incorrectly coalesced");
+  await until(() => focusAttempts === 2, "second navigation was incorrectly coalesced");
   await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(attempts, 1, "a failed focus must not duplicate the existing target");
   assert.equal(app.notices.has(b), true);
   assert.equal(app.local.data[web.keys.state].tasks[id].pending, true);
 });
@@ -3151,4 +3152,112 @@ test("reuse mode waits for an already-opening target tab instead of creating a d
   assert.equal(target.url, web.conversationUrl(id, agent));
   assert.equal(target.active, true);
   assert.equal(recent.url, web.conversationUrl("71", agent));
+});
+
+test("brush validates the displayed version, clears a verified reply once and never closes tabs", async () => {
+  const app = worker();
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const oldItem = { id, version: rules.displayVersion(currentTask(app)) };
+  await app.deliver(replyReport(now + 10000, now + 9000, "B"));
+  const item = { id, version: rules.displayVersion(currentTask(app)) };
+  const revision = exactRevision(app);
+  const before = structuredClone(app.tabs);
+  const clear = items => app.send({ kind: "tp.clear", items });
+  assert.equal((await clear([oldItem])).cleared, 0);
+  assert.equal(currentTask(app).pending, true);
+  assert.equal((await clear([item, item])).cleared, 1);
+  assert.equal(currentTask(app).readRevision, revision);
+  assert.equal(currentTask(app).pending, false);
+  assert.equal(app.notices.size, 0);
+  assert.equal((await clear([item])).cleared, 0);
+  assert.deepEqual(app.tabs, before);
+  await app.deliver(replyReport(now + 15000, now + 14000, "C"));
+  assert.equal(rules.isDismissed(currentTask(app)), false);
+  assert.equal(currentTask(app).pending, true);
+  assert.equal(app.notices.size, 1);
+});
+
+test("brush leaves running and unconfirmed read watermarks alone; access and list fences still apply", async () => {
+  for (const running of [true, false]) {
+    const app = worker();
+    await app.deliver(report(now, row()));
+    await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+    await app.deliver(report(now + 10000, row(now + 1000),
+      running ? { busy: true } : { busy: null, queueError: true }));
+    const before = structuredClone(currentTask(app));
+    const item = { id, version: rules.displayVersion(before) };
+    const clear = () => app.send({ kind: "tp.clear", items: [item] });
+    if (running) assert.equal((await app.send({ kind: "tp.dismiss", ...item })).ok, false);
+    currentTask(app).accessDeniedAt = now + 10000;
+    assert.equal((await clear()).cleared, 0);
+    delete currentTask(app).accessDeniedAt;
+    currentTask(app).listedAt--;
+    assert.equal((await clear()).cleared, 0);
+    currentTask(app).listedAt = before.listedAt;
+    assert.equal((await clear()).cleared, 1);
+    assert.equal(rules.isDismissed(currentTask(app)), true);
+    for (const key of ["acked", "readRevision", "pending", "readKeys"])
+      assert.deepEqual(currentTask(app)[key], before[key], key);
+    await app.deliver(replyReport(now + 15000, now + 14000, "B"));
+    assert.equal(rules.isDismissed(currentTask(app)), false);
+    assert.equal(currentTask(app).pending, true);
+  }
+});
+
+test("an existing target that cannot gain focus stays retryable without replacing another tab or creating a duplicate", async () => {
+  for (const mode of ["newtab", "reuse"]) {
+    const app = worker({ local: { [ui.keys.openMode]: mode } });
+    await app.deliver(report(now, row()));
+    await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+    app.tabs.push({ id: 9, windowId: 2, url: web.conversationUrl(id, agent), status: "complete", active: true });
+    const focus = app.chrome.windows.update;
+    app.chrome.windows.update = async win => win === 2 ? { id: 2, focused: false } : focus(win);
+    const open = () => app.send({ kind: "tp.open", id, revision: exactRevision(app), intent: "notice" });
+    assert.equal((await open()).ok, false);
+    assert.equal(app.tabs.length, 2);
+    assert.equal(app.tabs[0].url, web.page);
+    assert.equal(currentTask(app).pending, true);
+    assert.equal(app.notices.size, 1);
+    app.chrome.windows.update = focus;
+    assert.equal((await open()).ok, true);
+    assert.equal(app.tabs.length, 2);
+    assert.equal(currentTask(app).pending, false);
+  }
+});
+
+test("accepted reuse followed by a redirect is retryable without opening another tab", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const update = app.chrome.tabs.update;
+  app.chrome.tabs.update = (tabId, props) => update(tabId, props.url ? { ...props, url: web.page + "?redirected" } : props);
+  const result = await app.send({ kind: "tp.open", id, revision: exactRevision(app), intent: "notice" });
+  assert.equal(result.ok, false);
+  assert.equal(app.tabs.length, 1);
+  assert.equal(currentTask(app).pending, true);
+  assert.equal(app.notices.size, 1);
+});
+
+test("reuse of a stale notification keeps the newer reply unread through delayed landing after a focus failure", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const revision = exactRevision(app);
+  await app.deliver(replyReport(now + 10000, now + 9000, "B"));
+  const tab = app.tabs[0];
+  app.chrome.tabs.update = async (_, props) => {
+    tab.pendingUrl = props.url;
+    tab.status = "loading";
+    return structuredClone(tab);
+  };
+  app.chrome.windows.update = async () => ({ id: 1, focused: false });
+  assert.equal((await app.send({ kind: "tp.open", id, revision, intent: "notice" })).ok, false);
+  assert.equal(app.tabs.length, 1);
+  tab.url = tab.pendingUrl;
+  delete tab.pendingUrl;
+  tab.status = "complete";
+  await app.deliver(replyReport(now + 15000, now + 9000, "B"));
+  assert.equal(currentTask(app).pending, true);
+  assert.notEqual(currentTask(app).readRevision, exactRevision(app));
 });

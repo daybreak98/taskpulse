@@ -679,8 +679,21 @@ async function trial() {
     await frame2.waitForFunction(() => innerWidth === 96 && innerHeight === 28);
     const docked = await capsule2.boundingBox();
     assert.equal(docked.width, vertical.height); assert.equal(docked.height, vertical.width); assert.equal(docked.y, 8);
-    await external2.mouse.move(docked.x + docked.width / 2, docked.y + docked.height / 2, { steps: 8 });
-    await panel2.waitFor({ state: "visible" });
+    await capsule2.evaluate(el => {
+      const box = el.parentElement;
+      window.dockEvents = [];
+      for (const type of ["pointerenter", "pointerleave", "pointermove", "lostpointercapture"]) {
+        box.addEventListener(type, e => window.dockEvents.push([e.type, e.clientX, e.clientY, e.buttons, e.pointerType]));
+      }
+    });
+    await capsule2.locator("[data-filter='attention']").hover({ steps: 8 });
+    await panel2.waitFor({ state: "visible", timeout: 4000 }).catch(async error => {
+      console.error("Dock hover", docked, await capsule2.boundingBox(), await capsule2.evaluate(el => ({
+        events: window.dockEvents, hover: el.matches(":hover"), hidden: document.hidden,
+        focus: el.getRootNode().activeElement?.className, hit: el.getRootNode().elementFromPoint(48, 14)?.className
+      })));
+      throw error;
+    });
     await panel2.locator(".pin").click();
     await worker.evaluate(value => chrome.storage.local.set({ "tp-web-position": value }), position);
     console.log("Global isolated capsule drag, persistence across tabs and ordinary page interaction passed");
