@@ -265,10 +265,29 @@ async function trial() {
       assert.ok(icons.every(icon => icon.fits), JSON.stringify(icons));
       return icons.map(icon => icon.path);
     }
-    const statusPaths = await checkStatusIcons(compact);
+    async function checkNumberPill(counter, vertical = false) {
+      const pill = await counter.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return {
+          size: [box.width, box.height], radius: getComputedStyle(el).borderRadius,
+          icons: el.querySelectorAll(".number-symbol, svg").length,
+          cells: Array.from(el.querySelectorAll(".number"), button => {
+            const cell = button.getBoundingClientRect();
+            const num = button.querySelector(".number-value").getBoundingClientRect();
+            return [cell.width, cell.height, Math.abs(cell.x + cell.width / 2 - num.x - num.width / 2) < 1,
+              Math.abs(cell.y + cell.height / 2 - num.y - num.height / 2) < 1, getComputedStyle(button).fontSize];
+          })
+        };
+      });
+      assert.deepEqual(pill.size, vertical ? [28, 96] : [96, 28]);
+      assert.equal(pill.radius, "14px");
+      assert.equal(pill.icons, 0);
+      assert.deepEqual(pill.cells, Array(3).fill(vertical ? [28, 32, true, true, "16px"] : [32, 28, true, true, "16px"]));
+    }
+    await checkNumberPill(compact, true);
     assert.deepEqual(vertical, { x: 1372, y: 22, width: 28, height: 96 });
     const pillFont = await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize);
-    assert.equal(pillFont, "14px"); // symbols occupy the line above the count
+    assert.equal(pillFont, "16px");
     async function assertFitsContentViewport(page, locator) {
       let bounds, size;
       for (let i = 0; i < 60; i++) {
@@ -309,12 +328,11 @@ async function trial() {
     assert.deepEqual(await horizontal.boundingBox(), { x: 1172, y: 26, width: vertical.height, height: vertical.width });
     assert.equal(await horizontal.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     assert.deepEqual(await readPalette(horizontal), await readPalette(compact));
-    assert.deepEqual(await horizontal.locator(".number-symbol").allTextContents(), ["↻", "💬", "⚠"]);
-    assert.deepEqual(await checkStatusIcons(horizontal), statusPaths);
-    assert.deepEqual(await compact.locator(".number-symbol").allTextContents(), ["↻", "💬", "⚠"]);
+    await checkNumberPill(horizontal);
+    assert.equal(await compact.locator(".number-symbol").count(), 0);
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
-    // Neutral glass may pick up the page hue. The semantic palette must stay fixed.
+    // Retain the original blue base, translucent glass and semantic palette.
     const glass = await panel.evaluate(el => {
       const style = getComputedStyle(el);
       return {
@@ -324,7 +342,8 @@ async function trial() {
     });
     assert.deepEqual(glass.accents, ["#61b4df", "#e7b961", "#ee9385", "#90adbd", "#77bcac"]);
     const [baseR, baseG, baseB, baseAlpha] = glass.base.match(/[\d.]+/g).map(Number);
-    assert.ok(Math.max(baseR, baseG, baseB) - Math.min(baseR, baseG, baseB) < 10 && baseAlpha > 0 && baseAlpha < 1, glass.base);
+    assert.deepEqual([baseR, baseG, baseB], [29, 65, 86]);
+    assert.ok(baseAlpha > 0 && baseAlpha < 1, glass.base);
     assert.match(glass.filter, /blur\(/);
     const frameFilter = async frame => (await frame.frameElement()).evaluate(el => getComputedStyle(el).backdropFilter);
     assert.equal(await panel.locator("[data-mode='dataagent']").getAttribute("aria-pressed"), "true");
@@ -341,7 +360,7 @@ async function trial() {
       await new Promise(r => setTimeout(r, 50));
     const top = await compact.boundingBox();
     assert.equal(top.width, vertical.height); assert.equal(top.height, vertical.width); assert.equal(top.y, 8);
-    assert.deepEqual(await checkStatusIcons(compact), statusPaths);
+    await checkNumberPill(compact);
     assert.equal(await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     await compact.hover();
     await panel.waitFor({ state: "visible" });
@@ -416,20 +435,28 @@ async function trial() {
       "rgba(97, 159, 190, 0.38)", "running row must retain a visible blue fill");
     const runningRow = panel.locator(".row.running");
     assert.match(await runningRow.locator(".task-time").textContent(), /^(?:\d{1,2}s|\d{1,2}m[0-5]\ds)$/);
-    const bar = await runningRow.locator(".phase-line").evaluate(el => {
-      const plate = el.parentElement, track = el.getBoundingClientRect();
-      const old = plate.style.getPropertyValue("--progress");
-      try {
-        plate.style.setProperty("--progress", "50%");
-        const fill = getComputedStyle(el, "::after");
-        return { height: track.height, fraction: parseFloat(fill.width) / track.width,
-          color: fill.backgroundColor, belowTitle: track.top >= el.closest(".row").querySelector(".task-name").getBoundingClientRect().bottom };
-      } finally { plate.style.setProperty("--progress", old); }
-    });
-    assert.equal(bar.height, 2);
-    assert.ok(Math.abs(bar.fraction - .5) < .01 && bar.belowTitle, JSON.stringify(bar));
-    assert.equal(bar.color, "rgb(97, 180, 223)");
-    assert.equal((await group.locator(".group-line").boundingBox()).height, 2);
+    async function checkElapsedFill(row, color) {
+      assert.equal(await row.locator(".phase-line").count(), 0);
+      const values = await row.locator(".row-plate").evaluate(plate => {
+        const old = plate.style.getPropertyValue("--progress");
+        const box = plate.getBoundingClientRect();
+        try {
+          return ["0%", "50%", "100%"].map(value => {
+            plate.style.setProperty("--progress", value);
+            const fill = getComputedStyle(plate, "::before");
+            return { height: parseFloat(fill.height), plateHeight: box.height,
+              fraction: parseFloat(fill.width) / box.width, gradient: fill.backgroundImage };
+          });
+        } finally { plate.style.setProperty("--progress", old); }
+      });
+      for (const [i, fill] of values.entries()) {
+        assert.equal(fill.height, fill.plateHeight);
+        assert.ok(Math.abs(fill.fraction - i / 2) < .01, JSON.stringify(fill));
+        assert.ok(fill.gradient.startsWith("linear-gradient(") && fill.gradient.includes(color), fill.gradient);
+      }
+    }
+    await checkElapsedFill(runningRow, "144, 209, 237");
+    assert.equal((await group.locator(".group-line").boundingBox()).height, 1);
     assert.equal((await first.textContent()).trim(), task.name);
     assert.equal((await currentLeader()).tabId, leader.tabId);
     assert.ok(listReads() >= 1);
@@ -457,9 +484,8 @@ async function trial() {
     assert.equal(await panel.locator(".row.attention .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(200, 164, 96, 0.31)", "existing amber row tint must be preserved");
     assert.match(await panel.locator(".row.attention .task-time").textContent(), /^(?:\d{1,2}s|\d{1,2}m[0-5]\ds)$/);
-    assert.equal(await panel.locator(".row.attention .phase-line").evaluate(el =>
-      getComputedStyle(el, "::after").backgroundColor), "rgb(231, 185, 97)");
-    console.log("Elapsed phase bars, task state icons and compact clocks passed");
+    await checkElapsedFill(panel.locator(".row.attention"), "235, 202, 141");
+    console.log("Integrated elapsed fills, matched number pills and compact clocks passed");
     const toast = page.locator(root + " .toast").filter({ hasText: task.name });
     await toast.waitFor();
     assert.deepEqual(await toast.boundingBox(), { x: 1098, y: 14, width: 288, height: 64 });
@@ -573,6 +599,13 @@ async function trial() {
     const options = monitor(await openedOptions);
     await options.locator("#open-mode").waitFor();
     assert.equal(await options.locator("#open-mode").inputValue(), "newtab");
+    const symbolToggle = options.locator("#symbols-enabled");
+    assert.equal(await symbolToggle.isChecked(), false);
+    assert.equal(await options.locator("#symbol-editor").isVisible(), false);
+    await symbolToggle.check();
+    await options.locator("#chip-running svg").waitFor();
+    const statusPaths = await options.locator(".chip svg path").evaluateAll(paths => paths.map(p => p.getAttribute("d")));
+    assert.equal(new Set(statusPaths).size, 3);
     assert.deepEqual(await Promise.all(["#symbol-running", "#symbol-attention", "#symbol-stuck"]
       .map(selector => options.locator(selector).inputValue())), ["↻", "💬", "⚠"]);
     assert.equal(await options.locator("#symbol-running").getAttribute("maxlength"), null);
@@ -604,7 +637,12 @@ async function trial() {
     await liveCounter.locator("[data-filter='running'] svg").waitFor();
     assert.deepEqual(await checkStatusIcons(liveCounter), statusPaths);
     await options.bringToFront();
-    console.log("Vector status icons fit both capsule orientations and sync custom text and reset across tabs");
+    await symbolToggle.uncheck();
+    await other.bringToFront();
+    await liveCounter.locator(".number-symbol").first().waitFor({ state: "detached" });
+    await checkNumberPill(liveCounter);
+    await options.bringToFront();
+    console.log("Optional status icons, custom text, reset and return to counts sync across tabs");
     async function waitOpenMode(expected) {
       for (let i=0;i<40;i++) {
         const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]);
@@ -771,7 +809,7 @@ async function trial() {
     const persistentToast = persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name });
     assert.equal(await frameFilter(persistentFrame), glass.filter, "toast should blur the underlying page");
     assert.equal(await persistentToast.evaluate(el => getComputedStyle(el).backdropFilter), "none");
-    console.log("Neutral glass, status colors and isolated frame filters passed");
+    console.log("Blue glass, status colors and isolated frame filters passed");
     const persistentClose = persistentToast.locator(".toast-close");
     const hit = await persistentClose.boundingBox();
     assert.ok(hit.width >= 40 && hit.height >= 40);

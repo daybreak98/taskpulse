@@ -33,14 +33,14 @@
   host.id = hostId;
   host.dataset.surface = native ? "native" : side ? "side" : frameMode;
   // 便于排查「不同窗口跑着不同版本」：控制台可查 host.dataset.build
-  host.dataset.build = "2026-12-22.4";
+  host.dataset.build = "2026-12-22.5";
   host.style.setProperty("--pill-long", ui.pill.long + "px");
   host.style.setProperty("--pill-short", ui.pill.short + "px");
   const root = host.attachShadow({ mode: "open" });
 
   function counter(layout) {
     return `<div class="capsule ${layout}" role="group" aria-label="任务状态">${kinds.map(kind =>
-      `<button class="number" type="button" data-filter="${kind}" aria-controls="tp-conversations"><i class="number-symbol" aria-hidden="true"></i><span class="number-value">–</span></button>`
+      `<button class="number" type="button" data-filter="${kind}" aria-controls="tp-conversations"><span class="number-value">–</span></button>`
     ).join("")}</div>`;
   }
 
@@ -392,9 +392,6 @@
     const time = element("span", "task-time");
     const phase = task.runAt || task.phaseAt;
     if (phase && kinds.includes(tint) && !task.uncertain) {
-      const line = element("i", "phase-line");
-      line.setAttribute("aria-hidden", "true");
-      plate.append(line);
       // Keep second precision available on demand without widening the row.
       time.addEventListener("pointerenter", () => {
         const elapsed = ui.durationLabel(Date.now() - phase, { precise: true });
@@ -599,16 +596,26 @@
     const counts = groupMode === "tab" ? rules.view(state, now).counts : view.counts;
     totalCounts = counts;
     const warning = explain(view);
-    compact.classList.toggle("alerting", Boolean(warning));
     const allZero = !view.stale && kinds.every(kind => counts[kind] === 0);
     box.classList.toggle("symbols", symbols.enabled);
-    for (const counter of counters) counter.classList.toggle("all-zero", allZero);
+    for (const counter of counters) {
+      counter.classList.toggle("all-zero", allZero);
+      counter.classList.toggle("alerting", Boolean(warning));
+    }
     for (const button of buttons) {
       const kind = button.dataset.filter;
       const count = counts[kind];
       const value = view.stale ? "–" : String(count);
       button.querySelector(".number-value").textContent = value;
-      ui.paintSymbol(button.querySelector(".number-symbol"), kind, symbols[kind]);
+      let icon = button.querySelector(".number-symbol");
+      if (symbols.enabled && symbols[kind]) {
+        if (!icon) {
+          icon = element("i", "number-symbol");
+          icon.setAttribute("aria-hidden", "true");
+          button.prepend(icon);
+        }
+        ui.paintSymbol(icon, kind, symbols[kind]);
+      } else icon?.remove();
       button.setAttribute("aria-pressed", String(filter === kind));
       button.setAttribute("aria-expanded", String(expanded));
       button.classList.toggle("zero", !count || view.stale);

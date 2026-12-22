@@ -12,6 +12,7 @@
   let enabled = false, mode = "dataagent", jumpMode = ui.openModeDefaults, symbols = ui.symbols(undefined), symbolTimer = 0;
   function paintSymbols() {
     symbolsToggle.checked = symbols.enabled;
+    document.getElementById("symbol-editor").hidden = !symbols.enabled;
     for (const kind of symbolKinds) {
       if (document.activeElement !== symbolInputs[kind]) symbolInputs[kind].value = symbols[kind];
       ui.paintSymbol(symbolChips[kind], kind, symbols[kind]);
@@ -23,7 +24,7 @@
   }
   async function saveSymbols(message) {
     clearTimeout(symbolTimer); symbolTimer = 0;
-    await chrome.storage.local.set({ [ui.keys.symbols]: { ...symbols, version: 2 } });
+    await chrome.storage.local.set({ [ui.keys.symbols]: { ...symbols, version: ui.symbolVersion } });
     if (message) symbolsStatus.textContent = message;
   }
   function queueSymbolsSave() {
@@ -32,6 +33,7 @@
   }
   symbolsToggle.addEventListener("change", () => {
     symbols = readSymbols();
+    paintSymbols();
     symbolsToggle.disabled = true;
     void saveSymbols(symbols.enabled ? "已开启状态符号" : "已关闭状态符号")
       .catch(() => {}).finally(() => { symbolsToggle.disabled = false; });
@@ -50,7 +52,7 @@
     });
   }
   document.getElementById("symbols-reset").addEventListener("click", () => {
-    symbols = ui.symbols(undefined);
+    symbols = ui.symbols({ enabled: symbolsToggle.checked });
     for (const kind of symbolKinds) symbolInputs[kind].value = symbols[kind];
     paintSymbols();
     void saveSymbols("已恢复默认符号").catch(() => {});

@@ -2959,11 +2959,11 @@ test("toast close hides only the exact deadline event and leaves its next remind
 });
 
 
-test("status icons use activity, reply and warning defaults and sanitize grapheme clusters", () => {
+test("numeric counters default to no icons and optional symbols sanitize grapheme clusters", () => {
   assert.deepEqual(ui.symbolDefaults, { running: "↻", attention: "💬", stuck: "⚠" });
-  assert.deepEqual(ui.symbols(undefined), { enabled: true, running: "↻", attention: "💬", stuck: "⚠" });
+  assert.deepEqual(ui.symbols(undefined), { enabled: false, running: "↻", attention: "💬", stuck: "⚠" });
   assert.equal(ui.symbols({ enabled: false }).enabled, false);
-  assert.equal(ui.symbols({ enabled: "false" }).enabled, true);
+  assert.equal(ui.symbols({ enabled: "false" }).enabled, false);
   assert.equal(ui.symbols({ running: "" }).running, "");
   assert.equal(ui.symbols({ running: "😀😀😀" }).running, "😀😀");
   assert.equal(ui.symbols({ running: "👨‍👩‍👧‍👦A" }).running, "👨‍👩‍👧‍👦A");
@@ -2981,6 +2981,16 @@ test("only untouched legacy icon sets follow the new defaults", () => {
     const customized = { ...legacy, attention: glyph };
     assert.deepEqual(ui.savedSymbols(customized), customized);
   }
+});
+
+test("upgrades keep saved glyphs without adding icons until the user opts in", () => {
+  const old = { enabled: true, running: "动", attention: "", stuck: "!" };
+  assert.deepEqual(ui.savedSymbols(undefined), { enabled: false, ...ui.symbolDefaults });
+  for (const version of [undefined, 2]) {
+    assert.deepEqual(ui.savedSymbols({ ...old, version }), { ...old, enabled: false });
+  }
+  assert.deepEqual(ui.savedSymbols({ ...old, version: ui.symbolVersion }), old);
+  assert.equal(ui.savedSymbols({ version: ui.symbolVersion, enabled: false }).enabled, false);
 });
 
 test("duration clocks switch at 60 s, 60 min and 24 h, with a stable two-digit suffix", () => {

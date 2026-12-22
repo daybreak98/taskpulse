@@ -8,8 +8,9 @@
     toast: tabId => "tp-web-toast:" + tabId
   };
   const origins = ["http://*/*", "https://*/*"];
-  // 胶囊三个颜色的状态符号：默认开启，可按状态自定义（最长 2 个字符，留空表示不显示）。
+  // 胶囊三个颜色的状态符号：默认关闭，可按状态自定义（最长 2 个字符，留空表示不显示）。
   // Draw matching defaults as monochrome icons, independent of the system emoji font.
+  const symbolVersion = 3;
   const symbolDefaults = Object.freeze({ running: "↻", attention: "💬", stuck: "⚠" });
   const symbolPaths = {
     running: "M9.25 2.5A4.9 4.9 0 1 0 10.75 7.2A.93.93 0 0 0 8.95 6.75A3.05 3.05 0 1 1 7.92 3.78L6.85 4.8Q6.4 5.36 7.14 5.4H10.55Q11 5.4 11 4.95V1.55Q11 .8 10.48 1.3Z",
@@ -54,7 +55,7 @@
       return Array.from(clean).slice(0, 2).join("");
     };
     return {
-      enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
+      enabled: raw.enabled === true,
       running: glyph(raw.running, symbolDefaults.running),
       attention: glyph(raw.attention, symbolDefaults.attention),
       stuck: glyph(raw.stuck, symbolDefaults.stuck)
@@ -64,8 +65,11 @@
     // Older builds saved the entire preset even when only the switch changed.
     // Preserve partial customizations, intentional blanks and newly typed legacy glyphs.
     if (value && value.version === undefined && value.running === "▶" &&
-        value.attention === "Ⅱ" && value.stuck === "■") return symbols({ enabled: value.enabled });
-    return symbols(value);
+        value.attention === "Ⅱ" && value.stuck === "■") return symbols();
+    // Counts only on upgrade. Keep custom glyphs for an explicit opt-in.
+    const saved = symbols(value);
+    if (value?.version !== symbolVersion) saved.enabled = false;
+    return saved;
   }
   const twoDigits = n => String(n).padStart(2, "0");
   function durationLabel(ms, options = {}) {
@@ -197,5 +201,5 @@
     const platform = clean(task.group) || "未分组";
     return { key: "da:" + platform, name: platform, color: "" };
   }
-  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, durationLabel, symbols, savedSymbols, symbolDefaults, paintSymbol, openMode, openModeDefaults };
+  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, durationLabel, symbols, savedSymbols, symbolVersion, symbolDefaults, paintSymbol, openMode, openModeDefaults };
 })();

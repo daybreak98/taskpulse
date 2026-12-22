@@ -1,34 +1,35 @@
 *{box-sizing:border-box}
-body{margin:0;color:#f7f7fa;background:radial-gradient(ellipse at 20% 10%,#666971,transparent 48%),radial-gradient(ellipse at 95% 90%,#515359,transparent 56%),#2e2f33;background-attachment:fixed;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+body{margin:0;color:#eef6fb;background:radial-gradient(ellipse at 20% 10%,#416e89,transparent 48%),radial-gradient(ellipse at 95% 90%,#345b70,transparent 56%),#102b3c;background-attachment:fixed;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 main{max-width:600px;margin:36px auto;padding:0 24px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:25px}
 header img{width:48px;height:48px}
 h1{margin:0;font-size:23px}
 h2{margin:0 0 8px;font-size:15px}
-p{margin:6px 0 12px;color:#e1e2e6}
+p{margin:6px 0 12px;color:#d2e8f5}
 header p{margin:0}
-section{border:1px solid rgb(255 255 255 / .22);border-radius:14px;background:linear-gradient(155deg,rgb(255 255 255 / .10),transparent 40%),rgb(40 41 45 / .65);backdrop-filter:blur(22px);box-shadow:inset 0 1px 0 rgb(255 255 255 / .28),0 6px 18px rgb(0 0 0 / .12);margin:12px 0;padding:18px}
+section{border:1px solid rgb(164 212 235 / .34);border-radius:14px;background:linear-gradient(155deg,rgb(255 255 255 / .10),transparent 40%),rgb(29 65 86 / .78);backdrop-filter:blur(22px);box-shadow:inset 0 1px 0 rgb(255 255 255 / .28),0 6px 18px rgb(0 0 0 / .12);margin:12px 0;padding:18px}
 button{border:1px solid rgb(255 255 255 / .32);border-radius:8px;padding:8px 12px;color:#fff;background:rgb(255 255 255 / .12);cursor:pointer;margin:4px 8px 4px 0;font:inherit}
 button:hover{background:rgb(255 255 255 / .18)}
 button:disabled{opacity:.5}
 #status{font-size:12px;min-height:1em}
-.toggle{display:flex;align-items:center;gap:8px;margin:10px 0 12px;color:#f7f7fa;cursor:pointer}
+.toggle{display:flex;align-items:center;gap:8px;margin:10px 0 12px;color:#eef6fb;cursor:pointer}
 .toggle input{width:16px;height:16px;margin:0;accent-color:#5b9bc2}
 .symbol-rows{display:grid;gap:8px;margin:0 0 10px}
-.symbol-row{display:flex;align-items:center;gap:10px;color:#ececf0}
-.chip{width:34px;height:28px;border-radius:8px;display:grid;place-items:center;font-family:"Apple Symbols","Segoe UI Symbol","Noto Sans Symbols 2",sans-serif;font-size:15px;font-weight:650;line-height:1;color:#122e40;box-shadow:inset 0 0 0 1px rgb(255 255 255 / .22)}
+.symbol-row{display:flex;align-items:center;gap:10px;color:#e0eff8}
+.chip{width:34px;height:28px;border-radius:8px;display:grid;place-items:center;font-family:"Apple Symbols","Segoe UI Symbol","Noto Sans Symbols 2",sans-serif;font-size:15px;font-weight:650;line-height:1;color:#122e40;box-shadow:inset 0 0 0 1px rgb(164 212 235 / .34)}
 .chip.running{background:#4f9fce}
 .chip.attention{background:#c29746}
 .chip.stuck{background:#c96b60}
 .symbol-label{flex:1;font-size:13px}
-.symbol-row input{width:64px;padding:6px 8px;border-radius:7px;border:1px solid rgb(255 255 255 / .32);background:#28292d;color:#f7f7fa;font:inherit;text-align:center}
-#symbols-status{font-size:12px;min-height:1em}
-.option-row{display:flex;align-items:center;justify-content:space-between;gap:14px;color:#f7f7fa}
+.symbol-row input{width:64px;padding:6px 8px;border-radius:7px;border:1px solid rgb(255 255 255 / .32);background:#122e40;color:#eef6fb;font:inherit;text-align:center}
+#symbols-status{font-size:12px}
+#symbols-status:empty{margin:0}
+.option-row{display:flex;align-items:center;justify-content:space-between;gap:14px;color:#eef6fb}
 .option-row span{font-size:13px}
-.option-row select{min-width:220px;max-width:100%;height:32px;padding:4px 9px;border-radius:8px;border:1px solid rgb(255 255 255 / .32);background:#28292d;color:#f7f7fa;font:inherit}
+.option-row select{min-width:220px;max-width:100%;height:32px;padding:4px 9px;border-radius:8px;border:1px solid rgb(255 255 255 / .32);background:#122e40;color:#eef6fb;font:inherit}
 .option-row select:focus-visible{outline:2px solid #94d6f5;outline-offset:2px}
-#open-mode-help{font-size:12px;color:#e1e2e6}
+#open-mode-help{font-size:12px;color:#d2e8f5}
 #open-mode-status{font-size:12px;min-height:1em}
 @media (prefers-reduced-transparency:reduce){
-  section{background:#38393e;backdrop-filter:none}
+  section{background:#1d4156;backdrop-filter:none}
 }

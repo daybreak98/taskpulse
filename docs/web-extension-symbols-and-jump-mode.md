@@ -1,6 +1,6 @@
 # TaskPulse 网页版扩展：状态符号 / 一键清理 / 复用标签页跳转实现
 
-> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.4`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
+> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.5`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
 
 ## 1. 状态符号与一键清理（v2.2.3 / v2.2.4，基线功能）
 
@@ -8,14 +8,15 @@
 
 - **需求**：在「显示设置」打开的页面中增加配置项，可以给胶囊的三个颜色增加符号，用符号表示 agent 的三个状态：**思考中 / 待回复 / 阻塞**。原因：部分使用者容易忘记三种颜色的含义。
 - **行为**：
-  - 新增存储键 `tp-web-symbols`，结构 `{ version?: 2, enabled: boolean, running: string, attention: string, stuck: string }`；默认 `{ enabled: true, running: "↻", attention: "💬", stuck: "⚠" }`。
-  - 符号显示在胶囊每个数字的上方（紧凑竖排胶囊 `28×96` 与面板头部横向胶囊 `96×28` 都显示），颜色仍分别对应 蓝=思考中（running）、黄=待回复（attention）、红=阻塞（stuck）。
+  - 新增存储键 `tp-web-symbols`，结构 `{ version: 3, enabled: boolean, running: string, attention: string, stuck: string }`；默认 `{ enabled: false, running: "↻", attention: "💬", stuck: "⚠" }`。
+  - 开启后符号显示在胶囊每个数字的上方（紧凑竖排胶囊 `28×96` 与面板头部横向胶囊 `96×28` 都显示），颜色仍分别对应 蓝=思考中（running）、黄=待回复（attention）、红=阻塞（stuck）。
   - 「显示设置」页新增「状态符号」区块：开关 + 三个颜色各自的符号输入框（最多 2 个 Unicode grapheme cluster、去空白与控制字符、**留空表示该颜色不显示符号**）+ 颜色预览块 + 「恢复默认符号」；输入 300ms 防抖保存，`chrome.storage.onChanged` 同步到所有页面。
   - 相关文件：`ui-rules.js`（`keys.symbols`、`symbols()`、`symbolDefaults`）、`capsule.js`（`.number-symbol` 渲染 + storage 监听）、`capsule.css`、`options.html / options.js / options.css`。
-- **当前尺寸（v2.2.5 延续）**：默认符号使用 11px 圆角 SVG，设置页预览使用相同路径。自定义符号字号 11px / 字重 650 / 不透明度 .96；开符号时数字 14px；符号不裁切。
+- **当前尺寸（v2.2.5 延续）**：默认只显示 16px 数字。开启符号后，预设图标使用 11px 圆角 SVG，设置页预览使用相同路径。自定义符号字号 11px / 字重 650 / 不透明度 .96；开符号时数字 14px；符号不裁切。
 - 2026-12-22.3 将默认图标换为运转环、消息气泡、警告三角。读取完整的旧预设时跟随新版，保留开关；已有自定义组合和留空不变。新版保存时带 `version: 2`，手动输入整套旧符号也会保留。
-- 时长条沿用 `runAt` 或 `phaseAt` 到当前时间相对 `stuckMs` 的比例。蓝、黄、红任务行增加 2px 底部细条，悬停时间查看精确值。原有组内平均进度和提示阈值保持不变。
+- 行内进度沿用 `runAt` 或 `phaseAt` 到当前时间相对 `stuckMs` 的比例。蓝、黄、红任务行通过底色渐变显示进度，悬停时间查看精确值。原有组内平均进度和提示阈值保持不变。
 - 2026-12-22.4 用 `durationLabel` 统一会话计时、截止倒计时和快照年龄。在 60 秒、60 分钟、24 小时处进位，次级单位固定两位，如 `3m05s`、`1h08m`、`2d03h`。已用时向下取整到秒，倒计时向上取整到秒。悬停保留当前阶段的秒级明细。沿用原有 24 小时展示范围及重要任务、截止时间例外。
+- 2026-12-22.5 默认只显示数字。读取旧设置时保留自定义字符及留空项，用户手动开启后按 `version: 3` 保存并同步。横竖胶囊共用短边一半的圆角半径和等分网格。面板与提醒恢复蓝色磨砂。任务行保留整行渐变，分组标题恢复 1px 分隔线。
 
 ### 1.2 一键清理（小刷子）（已实现）
 
@@ -85,4 +86,5 @@
 - `fb9a7c5` 修复已有目标聚焦失败、复用后重定向引起的重复开页，以及旧通知在等待跳转时误读新回复的风险。
 - `304b2a8` 修正吸顶后只有鼠标移动、缺少进入事件时无法展开的问题。小刷子显示真实范围与数量。[该提交的隔离 Chromium 测试通过](https://github.com/daybreak98/taskpulse/actions/runs/51038362950/job/157579896668)，覆盖单标签两次复用、分组清理、浮层恢复、账号隔离和限流交接。
 - 本次收尾补充程序激活与真实访问的区分。曾复现点击 A 的旧提醒后，标签激活把 A 的延迟已读转给 B。修复后 B 保留未读，用户主动切回可正常确认。Node 回归 145 项通过，含四个入口的两种模式及 30 分钟待机恢复。相同 24 个冷会话模拟在预热后计时 10 分钟，续接前后均为 116 次请求。
+- `2026-12-22.5` 在 `a6cd842` 基础上统一数字胶囊和蓝色磨砂，撤下独立进度条。新增升级偏好、三种胶囊布局、进度渐变和符号开关回归。
 - [最新提交的检查结果](https://github.com/daybreak98/taskpulse/pull/20/checks)以对应提交的两个任务为准。浏览器用例只连接本地模拟服务。合并或发布前仍需在已登录的 DataAgent 环境检查草稿、滚动位置和实际浏览器工具栏交互。
