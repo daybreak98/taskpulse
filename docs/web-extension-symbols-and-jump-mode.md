@@ -1,6 +1,6 @@
 # TaskPulse 网页版扩展：状态符号 / 一键清理 / 复用标签页跳转实现
 
-> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.3`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
+> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.4`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
 
 ## 1. 状态符号与一键清理（v2.2.3 / v2.2.4，基线功能）
 
@@ -15,6 +15,7 @@
 - **当前尺寸（v2.2.5 延续）**：默认符号使用 11px 圆角 SVG，设置页预览使用相同路径。自定义符号字号 11px / 字重 650 / 不透明度 .96；开符号时数字 14px；符号不裁切。
 - 2026-12-22.3 将默认图标换为运转环、消息气泡、警告三角。读取完整的旧预设时跟随新版，保留开关；已有自定义组合和留空不变。新版保存时带 `version: 2`，手动输入整套旧符号也会保留。
 - 时长条沿用 `runAt` 或 `phaseAt` 到当前时间相对 `stuckMs` 的比例。蓝、黄、红任务行增加 2px 底部细条，悬停时间查看精确值。原有组内平均进度和提示阈值保持不变。
+- 2026-12-22.4 用 `durationLabel` 统一会话计时、截止倒计时和快照年龄。在 60 秒、60 分钟、24 小时处进位，次级单位固定两位，如 `3m05s`、`1h08m`、`2d03h`。已用时向下取整到秒，倒计时向上取整到秒。悬停保留当前阶段的秒级明细。沿用原有 24 小时展示范围及重要任务、截止时间例外。
 
 ### 1.2 一键清理（小刷子）（已实现）
 

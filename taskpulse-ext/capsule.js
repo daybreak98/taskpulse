@@ -33,7 +33,7 @@
   host.id = hostId;
   host.dataset.surface = native ? "native" : side ? "side" : frameMode;
   // 便于排查「不同窗口跑着不同版本」：控制台可查 host.dataset.build
-  host.dataset.build = "2026-12-22.3";
+  host.dataset.build = "2026-12-22.4";
   host.style.setProperty("--pill-long", ui.pill.long + "px");
   host.style.setProperty("--pill-short", ui.pill.short + "px");
   const root = host.attachShadow({ mode: "open" });
@@ -195,7 +195,7 @@
   function progress(task, now) {
     if (checkedTask(task)) return 1;
     const phase = task.runAt || task.phaseAt;
-    const until = task.uncertain ? task.observedAt : now;
+    const until = task.uncertain ? task.observedAt || phase : now;
     return phase ? Math.max(0, Math.min(1, (until - phase) / rules.stuckMs)) : 0;
   }
   function timeLabel(task, now) {
@@ -204,7 +204,7 @@
     if (task.status === "stuck" && task.failed) return "限流";
     if (task.deadlineAt) {
       const remaining = task.deadlineAt - now;
-      return remaining <= 0 ? "超时" : "剩 " + ui.durationLabel(remaining, true);
+      return remaining <= 0 ? "超时" : "剩 " + ui.durationLabel(remaining, { countdown: true });
     }
     const since = task.status === "running" || task.status === "stuck"
       ? task.runAt || task.phaseAt : task.update;
@@ -397,8 +397,7 @@
       plate.append(line);
       // Keep second precision available on demand without widening the row.
       time.addEventListener("pointerenter", () => {
-        const seconds = Math.max(0, Math.floor((Date.now() - phase) / 1_000));
-        const elapsed = seconds < 60 ? seconds + "s" : Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
+        const elapsed = ui.durationLabel(Date.now() - phase, { precise: true });
         time.title = (task.runAt ? "本轮运行 " : "回复待处理 ") + elapsed + " · 满格 " + ui.durationLabel(rules.stuckMs);
       });
     }
@@ -539,9 +538,10 @@
     for (const { task, row, plate, name, time, title } of rowViews) {
       row.classList.toggle("deadline-overdue", !!task.deadlineAt && task.deadlineAt <= now);
       const label = timeLabel(task, now);
-      const widthChanged = time.textContent.length !== label.length ||
-        time.textContent.endsWith("s") !== label.endsWith("s");
-      if (time.textContent !== label) time.textContent = label;
+      // Tabular digits keep their width, but changing the suffix can resize the title.
+      const previous = time.textContent;
+      const widthChanged = previous.length !== label.length || previous.at(-1) !== label.at(-1);
+      if (previous !== label) time.textContent = label;
       plate.style.setProperty("--progress", ((checkedTask(task) ? 0 : progress(task, now)) * 100).toFixed(1) + "%");
       if (widthChanged || resized || !name.dataset.width) fitText(name, title);
     }

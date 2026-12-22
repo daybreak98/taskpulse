@@ -67,11 +67,21 @@
         value.attention === "Ⅱ" && value.stuck === "■") return symbols({ enabled: value.enabled });
     return symbols(value);
   }
-  function durationLabel(ms, countdown = false) {
-    // Never report zero remaining before the actual deadline.
-    const round = countdown ? Math.ceil : Math.floor;
-    const seconds = round(Math.max(0, ms) / 1_000);
-    return seconds < 60 ? seconds + "s" : round(seconds / 60) + "m";
+  const twoDigits = n => String(n).padStart(2, "0");
+  function durationLabel(ms, options = {}) {
+    // Accept the original boolean countdown flag as well as named options.
+    const countdown = options === true || options.countdown;
+    const precise = options.precise;
+    // Round once at the second boundary. A positive countdown must never read 0s.
+    const value = Number.isFinite(ms) ? Math.max(0, ms) / 1_000 : 0;
+    const seconds = countdown ? Math.ceil(value) : Math.floor(value);
+    if (seconds < 60) return seconds + "s";
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + "m" + twoDigits(seconds % 60) + "s";
+    const hours = Math.floor(minutes / 60);
+    const head = hours < 24 ? hours + "h" : Math.floor(hours / 24) + "d" + twoDigits(hours % 24) + "h";
+    if (hours >= 24 && !precise) return head;
+    return head + twoDigits(minutes % 60) + "m" + (precise ? twoDigits(seconds % 60) + "s" : "");
   }
   // innerWidth/Height include classic scrollbars; fixed overlay geometry
   // must use the drawable content viewport, including in quirks mode.

@@ -415,7 +415,7 @@ async function trial() {
     assert.equal(await panel.locator(".row.running .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(97, 159, 190, 0.38)", "running row must retain a visible blue fill");
     const runningRow = panel.locator(".row.running");
-    assert.match(await runningRow.locator(".task-time").textContent(), /^\d+[sm]$/);
+    assert.match(await runningRow.locator(".task-time").textContent(), /^(?:\d{1,2}s|\d{1,2}m[0-5]\ds)$/);
     const bar = await runningRow.locator(".phase-line").evaluate(el => {
       const plate = el.parentElement, track = el.getBoundingClientRect();
       const old = plate.style.getPropertyValue("--progress");
@@ -456,7 +456,7 @@ async function trial() {
     console.log("Active reply end-to-end latency ms:", Date.now() - firstRelease);
     assert.equal(await panel.locator(".row.attention .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(200, 164, 96, 0.31)", "existing amber row tint must be preserved");
-    assert.match(await panel.locator(".row.attention .task-time").textContent(), /^\d+[sm]$/);
+    assert.match(await panel.locator(".row.attention .task-time").textContent(), /^(?:\d{1,2}s|\d{1,2}m[0-5]\ds)$/);
     assert.equal(await panel.locator(".row.attention .phase-line").evaluate(el =>
       getComputedStyle(el, "::after").backgroundColor), "rgb(231, 185, 97)");
     console.log("Elapsed phase bars, task state icons and compact clocks passed");
@@ -747,6 +747,7 @@ async function trial() {
     await reminderRow.click({ button: "right" });
     await reminderPanel.locator("[data-action='deadline-10']").click();
     await waitState(s => s?.tasks["11"]?.deadlineAt > Date.now(), "deadline configured in actual menu");
+    await reminderRow.locator(".task-time").filter({ hasText: /^剩 (?:10m00s|9m[0-5]\ds)$/ }).waitFor({ timeout: 5_000 });
     const thirdStamp = fixture.releaseReply(1_400);
     const thirdAt = Date.now();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + thirdStamp &&

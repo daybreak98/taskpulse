@@ -2983,15 +2983,30 @@ test("only untouched legacy icon sets follow the new defaults", () => {
   }
 });
 
-test("compact clocks use seconds below a minute and whole minutes thereafter", () => {
-  for (const [ms, label] of [[-1, "0s"], [0, "0s"], [999, "0s"], [1_000, "1s"],
-    [59_999, "59s"], [60_000, "1m"], [119_999, "1m"], [120_000, "2m"], [3_600_000, "60m"]]) {
-    assert.equal(ui.durationLabel(ms), label);
-  }
+test("duration clocks switch at 60 s, 60 min and 24 h, with a stable two-digit suffix", () => {
+  for (const [ms, expected] of [
+    [-1, "0s"], [0, "0s"], [999, "0s"], [1_000, "1s"], [59_999, "59s"],
+    [60_000, "1m00s"], [65_000, "1m05s"], [119_999, "1m59s"], [120_000, "2m00s"],
+    [3_599_999, "59m59s"], [3_600_000, "1h00m"], [3_959_999, "1h05m"],
+    [86_399_999, "23h59m"], [86_400_000, "1d00h"], [97_200_000, "1d03h"],
+    [186_359_999, "2d03h"], [1_036_800_000, "12d00h"]
+  ]) assert.equal(ui.durationLabel(ms), expected, String(ms));
+});
+
+test("phase tooltips retain precision beyond the two visible units", () => {
+  const detail = { precise: true };
+  assert.equal(ui.durationLabel(5_000, detail), "5s");
+  assert.equal(ui.durationLabel(65_000, detail), "1m05s");
+  assert.equal(ui.durationLabel(3_605_000, detail), "1h00m05s");
+  assert.equal(ui.durationLabel(97_625_000, detail), "1d03h07m05s");
+});
+
+test("countdowns keep the last positive second and roll over to the next unit", () => {
   assert.equal(ui.durationLabel(1, true), "1s");
-  assert.equal(ui.durationLabel(58_999, true), "59s");
-  assert.equal(ui.durationLabel(60_000, true), "1m");
-  assert.equal(ui.durationLabel(60_001, true), "2m");
+  for (const [ms, expected] of [
+    [1, "1s"], [58_999, "59s"], [59_999, "1m00s"], [60_000, "1m00s"],
+    [60_001, "1m01s"], [3_599_999, "1h00m"], [3_600_000, "1h00m"]
+  ]) assert.equal(ui.durationLabel(ms, { countdown: true }), expected, String(ms));
 });
 
 test("reuse mode prefers an already-open target conversation over every MRU candidate", async () => {
