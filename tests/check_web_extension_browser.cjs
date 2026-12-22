@@ -247,7 +247,7 @@ async function trial() {
     const opacityOf = counter => counter.evaluate(el => getComputedStyle(el).opacity);
     assert.equal(await opacityOf(compact), "1", "active counter must retain full opacity");
     const vertical = await compact.boundingBox();
-    async function checkTransport(counter) {
+    async function checkStatusIcons(counter) {
       const icons = await counter.locator(".number-symbol svg").evaluateAll(nodes => nodes.map(icon => {
         const rect = icon.getBoundingClientRect();
         const button = icon.closest("button");
@@ -260,12 +260,12 @@ async function trial() {
             Math.abs(rect.x + rect.width / 2 - bounds.x - bounds.width / 2) < 1
         };
       }));
-      assert.deepEqual(icons.map(icon => icon.glyph), ["▶", "Ⅱ", "■"]);
+      assert.deepEqual(icons.map(icon => icon.glyph), ["↻", "💬", "⚠"]);
       assert.equal(new Set(icons.map(icon => icon.path)).size, 3);
       assert.ok(icons.every(icon => icon.fits), JSON.stringify(icons));
       return icons.map(icon => icon.path);
     }
-    const transport = await checkTransport(compact);
+    const statusPaths = await checkStatusIcons(compact);
     assert.deepEqual(vertical, { x: 1372, y: 22, width: 28, height: 96 });
     const pillFont = await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize);
     assert.equal(pillFont, "14px"); // symbols occupy the line above the count
@@ -309,9 +309,9 @@ async function trial() {
     assert.deepEqual(await horizontal.boundingBox(), { x: 1172, y: 26, width: vertical.height, height: vertical.width });
     assert.equal(await horizontal.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     assert.deepEqual(await readPalette(horizontal), await readPalette(compact));
-    assert.deepEqual(await horizontal.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
-    assert.deepEqual(await checkTransport(horizontal), transport);
-    assert.deepEqual(await compact.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
+    assert.deepEqual(await horizontal.locator(".number-symbol").allTextContents(), ["↻", "💬", "⚠"]);
+    assert.deepEqual(await checkStatusIcons(horizontal), statusPaths);
+    assert.deepEqual(await compact.locator(".number-symbol").allTextContents(), ["↻", "💬", "⚠"]);
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
     // Neutral glass may pick up the page hue. The semantic palette must stay fixed.
@@ -341,7 +341,7 @@ async function trial() {
       await new Promise(r => setTimeout(r, 50));
     const top = await compact.boundingBox();
     assert.equal(top.width, vertical.height); assert.equal(top.height, vertical.width); assert.equal(top.y, 8);
-    assert.deepEqual(await checkTransport(compact), transport);
+    assert.deepEqual(await checkStatusIcons(compact), statusPaths);
     assert.equal(await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     await compact.hover();
     await panel.waitFor({ state: "visible" });
@@ -414,6 +414,22 @@ async function trial() {
     assert.equal((await panel.locator(".row.running").boundingBox()).height, 28);
     assert.equal(await panel.locator(".row.running .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(97, 159, 190, 0.38)", "running row must retain a visible blue fill");
+    const runningRow = panel.locator(".row.running");
+    assert.match(await runningRow.locator(".task-time").textContent(), /^\d+[sm]$/);
+    const bar = await runningRow.locator(".phase-line").evaluate(el => {
+      const plate = el.parentElement, track = el.getBoundingClientRect();
+      const old = plate.style.getPropertyValue("--progress");
+      try {
+        plate.style.setProperty("--progress", "50%");
+        const fill = getComputedStyle(el, "::after");
+        return { height: track.height, fraction: parseFloat(fill.width) / track.width,
+          color: fill.backgroundColor, belowTitle: track.top >= el.closest(".row").querySelector(".task-name").getBoundingClientRect().bottom };
+      } finally { plate.style.setProperty("--progress", old); }
+    });
+    assert.equal(bar.height, 2);
+    assert.ok(Math.abs(bar.fraction - .5) < .01 && bar.belowTitle, JSON.stringify(bar));
+    assert.equal(bar.color, "rgb(97, 180, 223)");
+    assert.equal((await group.locator(".group-line").boundingBox()).height, 2);
     assert.equal((await first.textContent()).trim(), task.name);
     assert.equal((await currentLeader()).tabId, leader.tabId);
     assert.ok(listReads() >= 1);
@@ -440,6 +456,10 @@ async function trial() {
     console.log("Active reply end-to-end latency ms:", Date.now() - firstRelease);
     assert.equal(await panel.locator(".row.attention .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(200, 164, 96, 0.31)", "existing amber row tint must be preserved");
+    assert.match(await panel.locator(".row.attention .task-time").textContent(), /^\d+[sm]$/);
+    assert.equal(await panel.locator(".row.attention .phase-line").evaluate(el =>
+      getComputedStyle(el, "::after").backgroundColor), "rgb(231, 185, 97)");
+    console.log("Elapsed phase bars, task state icons and compact clocks passed");
     const toast = page.locator(root + " .toast").filter({ hasText: task.name });
     await toast.waitFor();
     assert.deepEqual(await toast.boundingBox(), { x: 1098, y: 14, width: 288, height: 64 });
@@ -554,7 +574,7 @@ async function trial() {
     await options.locator("#open-mode").waitFor();
     assert.equal(await options.locator("#open-mode").inputValue(), "newtab");
     assert.deepEqual(await Promise.all(["#symbol-running", "#symbol-attention", "#symbol-stuck"]
-      .map(selector => options.locator(selector).inputValue())), ["▶", "Ⅱ", "■"]);
+      .map(selector => options.locator(selector).inputValue())), ["↻", "💬", "⚠"]);
     assert.equal(await options.locator("#symbol-running").getAttribute("maxlength"), null);
     assert.deepEqual(await options.locator(".chip").evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor)),
       ["rgb(79, 159, 206)", "rgb(194, 151, 70)", "rgb(201, 107, 96)"]);
@@ -577,12 +597,12 @@ async function trial() {
     await liveCounter.locator(".number-symbol").filter({ hasText: "😀😀" }).waitFor();
     await options.bringToFront();
     await options.locator("#symbols-reset").click();
-    await waitStoredSymbol("▶");
+    await waitStoredSymbol("↻");
     assert.deepEqual(await options.locator(".chip svg path").evaluateAll(paths =>
-      paths.map(path => path.getAttribute("d"))), transport);
+      paths.map(path => path.getAttribute("d"))), statusPaths);
     await other.bringToFront();
     await liveCounter.locator("[data-filter='running'] svg").waitFor();
-    assert.deepEqual(await checkTransport(liveCounter), transport);
+    assert.deepEqual(await checkStatusIcons(liveCounter), statusPaths);
     await options.bringToFront();
     console.log("Vector status icons fit both capsule orientations and sync custom text and reset across tabs");
     async function waitOpenMode(expected) {

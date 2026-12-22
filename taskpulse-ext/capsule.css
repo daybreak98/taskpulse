@@ -127,8 +127,8 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .group.quiet .group-open { opacity: .55; }
 .chevron { position: absolute; left: 4px; top: 10px; width: 5px; height: 5px; border-top: 1.2px solid var(--secondary); border-right: 1.2px solid var(--secondary); transform: rotate(45deg); }
 .group-head[aria-expanded="true"] .chevron { top: 11px; transform: rotate(-45deg); }
-.group-line { position: absolute; inset: auto 3px 0; height: 1px; background: rgb(255 255 255 / .12); pointer-events: none; }
-.group-line::after { content: ""; position: absolute; bottom: 0; width: var(--progress, 0%); height: 1px; background: var(--accent); opacity: .55; }
+.group-line { position: absolute; inset: auto 3px 0; height: 2px; border-radius: 1px; background: rgb(255 255 255 / .14); pointer-events: none; }
+.group-line::after { content: ""; position: absolute; bottom: 0; width: var(--progress, 0%); height: 100%; border-radius: inherit; background: var(--accent); opacity: .84; }
 .group-head.tab-group .group-name { border-left: 2px solid var(--group-color); padding-left: 5px; }
 .row { --row-tint: rgb(112 154 177 / .17); --row-glow: 145 194 219; --content-alpha: .8; position: relative; height: 28px; }
 .row.running { --row-tint: rgb(97 159 190 / .38); --row-glow: 144 209 237; --content-alpha: 1; }
@@ -140,6 +140,13 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .row::before { content: ""; background: rgb(0 0 0 / .38); }
 .row-plate { overflow: hidden; background: var(--row-tint); }
 .row-plate::before { position: absolute; content: ""; inset: 0 auto 0 0; width: var(--progress, 0%); background: linear-gradient(90deg, rgb(var(--row-glow) / .06), rgb(var(--row-glow) / .13) 80%, transparent); }
+/* Keep the elapsed-time marker below the text. A small tip makes the first seconds visible. */
+.phase-line { position: absolute; inset: auto 6px 1px; height: 2px; border-radius: 1px; background: rgb(0 0 0 / .24); }
+.phase-line::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--progress, 0%); border-radius: inherit; background: var(--accent); }
+.phase-line::before {
+  content: ""; position: absolute; left: clamp(0px, var(--progress, 0%) - 1.5px, 100% - 3px);
+  bottom: 0; width: 3px; height: 3px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 3px var(--accent);
+}
 .row:hover .row-plate { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .24); }
 .task-open { position: absolute; inset: 0 26px 0 0; display: flex; align-items: center; padding-left: 8px; min-width: 0; text-align: left; color: var(--ink); }
 .task-dot { display: none; }

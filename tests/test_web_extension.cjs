@@ -2959,9 +2959,9 @@ test("toast close hides only the exact deadline event and leaves its next remind
 });
 
 
-test("symbol defaults use a cohesive transport set and sanitize grapheme clusters", () => {
-  assert.deepEqual(ui.symbolDefaults, { running: "▶", attention: "Ⅱ", stuck: "■" });
-  assert.deepEqual(ui.symbols(undefined), { enabled: true, running: "▶", attention: "Ⅱ", stuck: "■" });
+test("status icons use activity, reply and warning defaults and sanitize grapheme clusters", () => {
+  assert.deepEqual(ui.symbolDefaults, { running: "↻", attention: "💬", stuck: "⚠" });
+  assert.deepEqual(ui.symbols(undefined), { enabled: true, running: "↻", attention: "💬", stuck: "⚠" });
   assert.equal(ui.symbols({ enabled: false }).enabled, false);
   assert.equal(ui.symbols({ enabled: "false" }).enabled, true);
   assert.equal(ui.symbols({ running: "" }).running, "");
@@ -2971,6 +2971,27 @@ test("symbol defaults use a cohesive transport set and sanitize grapheme cluster
   assert.equal(ui.openMode(undefined), "newtab");
   assert.equal(ui.openMode("reuse"), "reuse");
   assert.equal(ui.openMode("invalid"), "newtab");
+});
+
+test("only untouched legacy icon sets follow the new defaults", () => {
+  const legacy = { enabled: false, running: "▶", attention: "Ⅱ", stuck: "■" };
+  assert.deepEqual(ui.savedSymbols(legacy), { enabled: false, ...ui.symbolDefaults });
+  assert.deepEqual(ui.savedSymbols({ ...legacy, version: 2 }), legacy);
+  for (const glyph of ["", "!", "♫"]) {
+    const customized = { ...legacy, attention: glyph };
+    assert.deepEqual(ui.savedSymbols(customized), customized);
+  }
+});
+
+test("compact clocks use seconds below a minute and whole minutes thereafter", () => {
+  for (const [ms, label] of [[-1, "0s"], [0, "0s"], [999, "0s"], [1_000, "1s"],
+    [59_999, "59s"], [60_000, "1m"], [119_999, "1m"], [120_000, "2m"], [3_600_000, "60m"]]) {
+    assert.equal(ui.durationLabel(ms), label);
+  }
+  assert.equal(ui.durationLabel(1, true), "1s");
+  assert.equal(ui.durationLabel(58_999, true), "59s");
+  assert.equal(ui.durationLabel(60_000, true), "1m");
+  assert.equal(ui.durationLabel(60_001, true), "2m");
 });
 
 test("reuse mode prefers an already-open target conversation over every MRU candidate", async () => {

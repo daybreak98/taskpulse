@@ -9,13 +9,14 @@
   };
   const origins = ["http://*/*", "https://*/*"];
   // 胶囊三个颜色的状态符号：默认开启，可按状态自定义（最长 2 个字符，留空表示不显示）。
-  // Keep the stored characters editable. Only matching defaults use the
-  // optical play / pause / stop shapes, independent of OS symbol fonts.
-  const symbolDefaults = Object.freeze({ running: "▶", attention: "Ⅱ", stuck: "■" });
+  // Draw matching defaults as monochrome icons, independent of the system emoji font.
+  const symbolDefaults = Object.freeze({ running: "↻", attention: "💬", stuck: "⚠" });
   const symbolPaths = {
-    running: "M2 2.3Q2 .65 3.5 1.48L10.25 5.1Q11.8 6 10.25 6.9L3.5 10.52Q2 11.35 2 9.7Z",
-    attention: "M2 2.5Q2 1.5 3 1.5H4Q5 1.5 5 2.5V9.5Q5 10.5 4 10.5H3Q2 10.5 2 9.5ZM7 2.5Q7 1.5 8 1.5H9Q10 1.5 10 2.5V9.5Q10 10.5 9 10.5H8Q7 10.5 7 9.5Z",
-    stuck: "M3.6 2H8.4Q10 2 10 3.6V8.4Q10 10 8.4 10H3.6Q2 10 2 8.4V3.6Q2 2 3.6 2Z"
+    running: "M9.25 2.5A4.9 4.9 0 1 0 10.75 7.2A.93.93 0 0 0 8.95 6.75A3.05 3.05 0 1 1 7.92 3.78L6.85 4.8Q6.4 5.36 7.14 5.4H10.55Q11 5.4 11 4.95V1.55Q11 .8 10.48 1.3Z",
+    attention: "M3.5 1.25H8.5Q11.5 1.25 11.5 4.25V6.5Q11.5 9.5 8.5 9.5H5.6L2.85 11.18Q2.2 11.56 2.3 10.78L2.52 9.4Q.5 8.95 .5 6.5V4.25Q.5 1.25 3.5 1.25Z" +
+      "M2.5 5.4a.8.8 0 1 0 1.6 0a.8.8 0 1 0-1.6 0M5.2 5.4a.8.8 0 1 0 1.6 0a.8.8 0 1 0-1.6 0M7.9 5.4a.8.8 0 1 0 1.6 0a.8.8 0 1 0-1.6 0",
+    stuck: "M5 .97Q6-.57 7 .97L11.55 9.35Q12.3 10.95 10.5 10.95H1.5Q-.3 10.95 .45 9.35Z" +
+      "M5.12 4.14a.88.88 0 1 1 1.76 0L6.72 6.65a.72.72 0 0 1-1.44 0ZM5.1 8.94a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0"
   };
   function paintSymbol(node, kind, glyph) {
     if (node.dataset.symbol === glyph) return;
@@ -34,6 +35,7 @@
     icon.setAttribute("focusable", "false");
     desc.textContent = glyph;
     path.setAttribute("fill", "currentColor");
+    path.setAttribute("fill-rule", "evenodd");
     path.setAttribute("d", symbolPaths[kind]);
     icon.append(desc, path);
     node.replaceChildren(icon);
@@ -57,6 +59,19 @@
       attention: glyph(raw.attention, symbolDefaults.attention),
       stuck: glyph(raw.stuck, symbolDefaults.stuck)
     };
+  }
+  function savedSymbols(value) {
+    // Older builds saved the entire preset even when only the switch changed.
+    // Preserve partial customizations, intentional blanks and newly typed legacy glyphs.
+    if (value && value.version === undefined && value.running === "▶" &&
+        value.attention === "Ⅱ" && value.stuck === "■") return symbols({ enabled: value.enabled });
+    return symbols(value);
+  }
+  function durationLabel(ms, countdown = false) {
+    // Never report zero remaining before the actual deadline.
+    const round = countdown ? Math.ceil : Math.floor;
+    const seconds = round(Math.max(0, ms) / 1_000);
+    return seconds < 60 ? seconds + "s" : round(seconds / 60) + "m";
   }
   // innerWidth/Height include classic scrollbars; fixed overlay geometry
   // must use the drawable content viewport, including in quirks mode.
@@ -172,5 +187,5 @@
     const platform = clean(task.group) || "未分组";
     return { key: "da:" + platform, name: platform, color: "" };
   }
-  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, symbols, symbolDefaults, paintSymbol, openMode, openModeDefaults };
+  globalThis.TaskPulseUI = { keys, origins, viewportSize, normalized, place, move, pill, glassLayout, glassClip, ordinary, buildGroups, groupFor, durationLabel, symbols, savedSymbols, symbolDefaults, paintSymbol, openMode, openModeDefaults };
 })();

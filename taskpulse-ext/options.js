@@ -23,7 +23,7 @@
   }
   async function saveSymbols(message) {
     clearTimeout(symbolTimer); symbolTimer = 0;
-    await chrome.storage.local.set({ [ui.keys.symbols]: symbols });
+    await chrome.storage.local.set({ [ui.keys.symbols]: { ...symbols, version: 2 } });
     if (message) symbolsStatus.textContent = message;
   }
   function queueSymbolsSave() {
@@ -61,7 +61,7 @@
     mode = saved[ui.keys.grouping] === "tab" ? "tab" : "dataagent";
     jumpMode = ui.openMode(saved[ui.keys.openMode]);
     openModeSelect.value = jumpMode;
-    if (!symbolTimer) { symbols = ui.symbols(saved[ui.keys.symbols]); paintSymbols(); }
+    if (!symbolTimer) { symbols = ui.savedSymbols(saved[ui.keys.symbols]); paintSymbols(); }
     globalButton.textContent = enabled ? "关闭全网页显示并撤销授权" : "启用全网页显示";
     group.textContent = mode === "tab" ? "切换为 DataAgent 分组" : "切换为标签组";
   }
@@ -107,7 +107,7 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     if (changes[ui.keys.enabled] || changes[ui.keys.grouping] || changes[ui.keys.openMode]) void refresh();
-    if (changes[ui.keys.symbols]) { symbols = ui.symbols(changes[ui.keys.symbols].newValue); paintSymbols(); }
+    if (changes[ui.keys.symbols]) { symbols = ui.savedSymbols(changes[ui.keys.symbols].newValue); paintSymbols(); }
   });
   paintSymbols();
   void refresh();

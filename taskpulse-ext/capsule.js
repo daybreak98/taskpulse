@@ -33,7 +33,7 @@
   host.id = hostId;
   host.dataset.surface = native ? "native" : side ? "side" : frameMode;
   // 便于排查「不同窗口跑着不同版本」：控制台可查 host.dataset.build
-  host.dataset.build = "2026-12-22.2";
+  host.dataset.build = "2026-12-22.3";
   host.style.setProperty("--pill-long", ui.pill.long + "px");
   host.style.setProperty("--pill-short", ui.pill.short + "px");
   const root = host.attachShadow({ mode: "open" });
@@ -204,14 +204,11 @@
     if (task.status === "stuck" && task.failed) return "限流";
     if (task.deadlineAt) {
       const remaining = task.deadlineAt - now;
-      return remaining <= 0 ? "超时" : "剩 " + Math.ceil(remaining / 60_000) + "m";
+      return remaining <= 0 ? "超时" : "剩 " + ui.durationLabel(remaining, true);
     }
-    if (task.status === "running" || task.status === "stuck") {
-      const since = task.runAt || task.phaseAt;
-      const seconds = since ? Math.max(0, Math.floor((now - since) / 1_000)) : 0;
-      return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-    }
-    return Math.max(0, Math.floor((now - (task.update || now)) / 60_000)) + "m";
+    const since = task.status === "running" || task.status === "stuck"
+      ? task.runAt || task.phaseAt : task.update;
+    return ui.durationLabel(now - (since || now));
   }
 
   function showFlash(text) {
@@ -393,6 +390,18 @@
     link.setAttribute("aria-label", title + "，" + (task.uncertain && !done ? "状态待确认" : names[taskStatus(task)]));
     const name = element("span", "task-name", title);
     const time = element("span", "task-time");
+    const phase = task.runAt || task.phaseAt;
+    if (phase && kinds.includes(tint) && !task.uncertain) {
+      const line = element("i", "phase-line");
+      line.setAttribute("aria-hidden", "true");
+      plate.append(line);
+      // Keep second precision available on demand without widening the row.
+      time.addEventListener("pointerenter", () => {
+        const seconds = Math.max(0, Math.floor((Date.now() - phase) / 1_000));
+        const elapsed = seconds < 60 ? seconds + "s" : Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
+        time.title = (task.runAt ? "本轮运行 " : "回复待处理 ") + elapsed + " · 满格 " + ui.durationLabel(rules.stuckMs);
+      });
+    }
     time.setAttribute("aria-hidden", "true");
     link.append(element("i", "task-dot"), name, time);
     link.addEventListener("click", async () => {
@@ -530,7 +539,8 @@
     for (const { task, row, plate, name, time, title } of rowViews) {
       row.classList.toggle("deadline-overdue", !!task.deadlineAt && task.deadlineAt <= now);
       const label = timeLabel(task, now);
-      const widthChanged = time.textContent.length !== label.length;
+      const widthChanged = time.textContent.length !== label.length ||
+        time.textContent.endsWith("s") !== label.endsWith("s");
       if (time.textContent !== label) time.textContent = label;
       plate.style.setProperty("--progress", ((checkedTask(task) ? 0 : progress(task, now)) * 100).toFixed(1) + "%");
       if (widthChanged || resized || !name.dataset.width) fitText(name, title);
@@ -625,7 +635,7 @@
     }
     if (!expanded) { layoutSurface(); return; }
     const age = state.at ? now - state.at : 0;
-    const panelNote = flash || warning || (age > 12_000 ? "数据 " + Math.round(age / 1000) + " 秒前" : "");
+    const panelNote = flash || warning || (age > 12_000 ? "数据 " + ui.durationLabel(age) + " 前" : "");
     note.textContent = panelNote;
     note.hidden = !panelNote;
     note.classList.toggle("flash", Boolean(flash && !warning));
@@ -933,7 +943,7 @@
         choices.clear(); lastRows = "";
       }
       if (changes[ui.keys.tabGroups]) tabGroups = changes[ui.keys.tabGroups].newValue || {};
-      if (changes[ui.keys.symbols]) symbols = ui.symbols(changes[ui.keys.symbols].newValue);
+      if (changes[ui.keys.symbols]) symbols = ui.savedSymbols(changes[ui.keys.symbols].newValue);
     }
     if (changes[web.keys.state] || changes[pinKey] || changes[ui.keys.position] ||
         changes[ui.keys.grouping] || changes[ui.keys.tabGroups] || changes[ui.keys.hidden] ||
@@ -948,7 +958,7 @@
     if (!frame && !prefsChanged.has(ui.keys.position)) position = items[ui.keys.position];
     if (!prefsChanged.has(ui.keys.grouping)) groupMode = items[ui.keys.grouping] === "tab" ? "tab" : "dataagent";
     if (!prefsChanged.has(ui.keys.tabGroups)) tabGroups = items[ui.keys.tabGroups] || {};
-    if (!prefsChanged.has(ui.keys.symbols)) symbols = ui.symbols(items[ui.keys.symbols]);
+    if (!prefsChanged.has(ui.keys.symbols)) symbols = ui.savedSymbols(items[ui.keys.symbols]);
     if (!hiddenChanged) hiddenFlag = items[ui.keys.hidden] === true;
     render();
   }).catch(() => {});
