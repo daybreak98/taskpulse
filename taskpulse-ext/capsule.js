@@ -33,7 +33,7 @@
   host.id = hostId;
   host.dataset.surface = native ? "native" : side ? "side" : frameMode;
   // 便于排查「不同窗口跑着不同版本」：控制台可查 host.dataset.build
-  host.dataset.build = "2026-12-22.1";
+  host.dataset.build = "2026-12-22.2";
   host.style.setProperty("--pill-long", ui.pill.long + "px");
   host.style.setProperty("--pill-short", ui.pill.short + "px");
   const root = host.attachShadow({ mode: "open" });

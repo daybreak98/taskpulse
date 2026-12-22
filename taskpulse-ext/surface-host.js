@@ -19,6 +19,9 @@
     panel.style.visibility === "visible" && panel.getClientRects().length > 0;
   const visible = () => !document.hidden && enabled && !overlayHidden && alive() &&
     !globalThis.TaskPulseWeb?.conversationPage(location.href);
+  // Apply the filter on the page side of the frame boundary (see capsule.css).
+  const glassFilter = () => matchMedia("(prefers-reduced-transparency: reduce)").matches
+    ? "none" : "blur(22px) saturate(135%) brightness(.8)";
   function createFrame(mode) {
     const frame = document.createElement("iframe");
     frame.title = mode === "panel" ? "TaskPulse" : "TaskPulse 提醒";
@@ -46,6 +49,7 @@
     panelSize = { expanded: expanded === true, panelHeight: Math.max(0, Math.min(dimensions().height, Math.ceil(Number(panelHeight) || 0))) };
     reposition();
     if (panel) {
+      panel.style.backdropFilter = panelSize.expanded ? glassFilter() : "none";
       panel.style.visibility = "visible";
       panelReady = true;
       if (watchdog !== null) clearTimeout(watchdog);
@@ -59,7 +63,7 @@
     if (!toast) {
       toast = createFrame("toast");
       Object.assign(toast.style, { top: "14px", right: "14px", width: Math.max(1, Math.min(288, dimensions().width - 28)) + "px",
-        height: "1px", visibility: "hidden" });
+        height: "1px", borderRadius: "12px", backdropFilter: glassFilter(), visibility: "hidden" });
     } else signalFrame(toast, { type: "tp-host-refresh" });
   }
   function finishDrag(notify = true) {

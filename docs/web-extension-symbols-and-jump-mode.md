@@ -1,6 +1,6 @@
 # TaskPulse 网页版扩展：状态符号 / 一键清理 / 复用标签页跳转实现
 
-> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.1`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
+> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.2`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
 
 ## 1. 状态符号与一键清理（v2.2.3 / v2.2.4，基线功能）
 

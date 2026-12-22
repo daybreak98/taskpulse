@@ -314,6 +314,19 @@ async function trial() {
     assert.deepEqual(await compact.locator(".number-symbol").allTextContents(), ["▶", "Ⅱ", "■"]);
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
+    // Neutral glass may pick up the page hue. The semantic palette must stay fixed.
+    const glass = await panel.evaluate(el => {
+      const style = getComputedStyle(el);
+      return {
+        base: style.backgroundColor, filter: style.backdropFilter,
+        accents: ["running", "attention", "stuck", "seen", "done"].map(key => style.getPropertyValue("--" + key).trim())
+      };
+    });
+    assert.deepEqual(glass.accents, ["#61b4df", "#e7b961", "#ee9385", "#90adbd", "#77bcac"]);
+    const [baseR, baseG, baseB, baseAlpha] = glass.base.match(/[\d.]+/g).map(Number);
+    assert.ok(Math.max(baseR, baseG, baseB) - Math.min(baseR, baseG, baseB) < 10 && baseAlpha > 0 && baseAlpha < 1, glass.base);
+    assert.match(glass.filter, /blur\(/);
+    const frameFilter = async frame => (await frame.frameElement()).evaluate(el => getComputedStyle(el).backdropFilter);
     assert.equal(await panel.locator("[data-mode='dataagent']").getAttribute("aria-pressed"), "true");
     assert.equal(await panel.locator(".footer > span:first-child").textContent(), "WEB");
     await page.mouse.move(600, 400);
@@ -543,6 +556,8 @@ async function trial() {
     assert.deepEqual(await Promise.all(["#symbol-running", "#symbol-attention", "#symbol-stuck"]
       .map(selector => options.locator(selector).inputValue())), ["▶", "Ⅱ", "■"]);
     assert.equal(await options.locator("#symbol-running").getAttribute("maxlength"), null);
+    assert.deepEqual(await options.locator(".chip").evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor)),
+      ["rgb(79, 159, 206)", "rgb(194, 151, 70)", "rgb(201, 107, 96)"]);
     await options.locator("#symbol-running").fill("😀😀😀");
     await options.locator("#symbol-attention").focus(); // blur commits the normalized grapheme limit to the input
     async function waitStoredSymbol(expected) {
@@ -646,6 +661,8 @@ async function trial() {
     assert.equal(await frame2.evaluate(() => getComputedStyle(document.documentElement).colorScheme), "light");
     const capsule2 = frame2.locator(root + " .compact");
     const panel2 = frame2.locator(root + " .panel");
+    assert.equal(await frameFilter(frame2), glass.filter, "blur the page behind the isolated panel");
+    assert.equal(await panel2.evaluate(el => getComputedStyle(el).backdropFilter), "none", "avoid double filtering");
     const headerCapsule = panel2.locator(".horizontal");
     await capsule2.waitFor({ state: "hidden" });
     assert.equal((await headerCapsule.boundingBox()).height, 28);
@@ -677,6 +694,7 @@ async function trial() {
     // The outer iframe applies the new hit area asynchronously after the
     // inner capsule has changed size. Enter only once they agree.
     await frame2.waitForFunction(() => innerWidth === 96 && innerHeight === 28);
+    assert.equal(await frameFilter(frame2), "none", "compact counter should not blur the page");
     const docked = await capsule2.boundingBox();
     assert.equal(docked.width, vertical.height); assert.equal(docked.height, vertical.width); assert.equal(docked.y, 8);
     await capsule2.hover();
@@ -730,6 +748,9 @@ async function trial() {
     const persistentFrame = await waitFrame(external, "toast");
     await persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name }).waitFor({ timeout: 8_000 });
     const persistentToast = persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name });
+    assert.equal(await frameFilter(persistentFrame), glass.filter, "toast should blur the underlying page");
+    assert.equal(await persistentToast.evaluate(el => getComputedStyle(el).backdropFilter), "none");
+    console.log("Neutral glass, status colors and isolated frame filters passed");
     const persistentClose = persistentToast.locator(".toast-close");
     const hit = await persistentClose.boundingBox();
     assert.ok(hit.width >= 40 && hit.height >= 40);
