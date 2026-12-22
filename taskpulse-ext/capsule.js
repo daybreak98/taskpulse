@@ -60,7 +60,7 @@
         </header>
         <p class="note" role="status" hidden></p>
         <div class="groups"></div>
-        <footer class="footer"><span>WEB</span><span class="footer-tools"><button type="button" class="brush" aria-label="清空当前列表（不关闭标签页）" title="清空当前列表（不关闭标签页）"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path class="brush-handle" d="M12.7 2.1l1.2 1.2-3.3 3.3-1.2-1.2z"/><path class="brush-head" d="M8.6 6.5l1.8 1.8-1.2 1.2c-1.2 1.2-2.8 1.7-4.4 2.2-.5.2-.9.5-1.3.9.2-.6.3-1.2.7-1.8 1-1.3 1.3-2.7 2.5-3.8z"/><path class="brush-bristle" d="M5.9 9.7l2 2M4.9 11.2l1.4 1.4"/></svg></button><button type="button" class="settings" aria-label="显示设置">显示设置</button></span></footer>
+        <footer class="footer"><span>WEB</span><span class="footer-tools"><button type="button" class="brush" aria-label="清理当前分组视图"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path class="brush-handle" d="M12.7 2.1l1.2 1.2-3.3 3.3-1.2-1.2z"/><path class="brush-head" d="M8.6 6.5l1.8 1.8-1.2 1.2c-1.2 1.2-2.8 1.7-4.4 2.2-.5.2-.9.5-1.3.9.2-.6.3-1.2.7-1.8 1-1.3 1.3-2.7 2.5-3.8z"/><path class="brush-bristle" d="M5.9 9.7l2 2M4.9 11.2l1.4 1.4"/></svg></button><button type="button" class="settings" aria-label="显示设置">显示设置</button></span></footer>
       </section>
     </aside>
     <div class="toast-stack" aria-live="polite" hidden></div>`;
@@ -225,11 +225,16 @@
     }, 3_000);
   }
 
+  function cancelHover() {
+    clearTimeout(hoverTimer);
+    hoverTimer = null;
+  }
+
   function setExpanded(value) {
     if (toastOnly) return;
     expanded = side || value;
     if (!value) { actionError = ""; flash = ""; menu = null; }
-    clearTimeout(hoverTimer);
+    cancelHover();
     render();
   }
 
@@ -245,7 +250,7 @@
     hiddenFlag = true;
     if (pinned) savePin(false);
     expanded = false;
-    clearTimeout(hoverTimer);
+    cancelHover();
     void chrome.storage.local.set({ [ui.keys.hidden]: true }).catch(() => {});
     render();
   }
@@ -601,6 +606,10 @@
       button.title = names[kind] + " · " + (view.stale ? "待更新" : value);
       button.setAttribute("aria-label", button.title);
     }
+    // The brush follows DA/TAB membership, including collapsed and filtered rows.
+    const scope = groupMode === "tab" ? "TAB" : "DA";
+    brush.title = "清理 " + scope + " 视图全部 " + view.tasks.length + " 条会话（含筛选外，保留标签页）";
+    brush.setAttribute("aria-label", brush.title);
     brush.disabled = !view.tasks.length;
     compact.hidden = side || expanded;
     panel.hidden = !expanded;
@@ -655,15 +664,21 @@
   brush.addEventListener("click", () => { void clearList(); });
   pin.addEventListener("click", () => { savePin(!pinned); render(); });
   root.querySelector(".close").addEventListener("click", event => { if (event.isTrusted || event.detail !== undefined) hideOverlay(); });
-  box.addEventListener("pointerenter", event => {
+  function hoverPanel(event) {
     if (event.pointerType === "touch" || drag || toastOnly || side) return;
     hovered = true;
-    clearTimeout(hoverTimer);
+    cancelHover();
     if (!expanded && !event.buttons) hoverTimer = setTimeout(() => setExpanded(true), 120);
+  }
+  box.addEventListener("pointerenter", hoverPanel);
+  // After docking a cross-origin frame Chromium can deliver movement over
+  // the pill without a new pointerenter. Arm once, never reset on each move.
+  if (frame && !toastOnly) compact.addEventListener("pointermove", event => {
+    if (!expanded && hoverTimer === null && !event.buttons) hoverPanel(event);
   });
   box.addEventListener("pointerleave", () => {
     hovered = false;
-    clearTimeout(hoverTimer);
+    cancelHover();
     if (!drag && !side && !pinned && expanded && !root.activeElement?.matches(":focus-visible")) {
       hoverTimer = setTimeout(() => setExpanded(false), 150);
     }
@@ -676,7 +691,7 @@
     // A new deliberate click is not the synthetic click from a prior drag.
     suppressClickUntil = 0;
     if (side || toastOnly || drag || !event.target.closest(".compact,.horizontal,.header-blank")) return;
-    clearTimeout(hoverTimer);
+    cancelHover();
     drag = { pointer: event.pointerId, gesture: ++gestureSerial, x: event.screenX, y: event.screenY,
       start: ui.normalized(position), dx: 0, dy: 0, moved: false, target: event.target };
     if (frame) post({ type: "tp-frame-drag-start", gesture: drag.gesture, x: drag.x, y: drag.y });

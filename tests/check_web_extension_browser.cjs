@@ -679,21 +679,8 @@ async function trial() {
     await frame2.waitForFunction(() => innerWidth === 96 && innerHeight === 28);
     const docked = await capsule2.boundingBox();
     assert.equal(docked.width, vertical.height); assert.equal(docked.height, vertical.width); assert.equal(docked.y, 8);
-    await capsule2.evaluate(el => {
-      const box = el.parentElement;
-      window.dockEvents = [];
-      for (const type of ["pointerenter", "pointerleave", "pointermove", "lostpointercapture"]) {
-        box.addEventListener(type, e => window.dockEvents.push([e.type, e.clientX, e.clientY, e.buttons, e.pointerType]));
-      }
-    });
-    await capsule2.locator("[data-filter='attention']").hover({ steps: 8 });
-    await panel2.waitFor({ state: "visible", timeout: 4000 }).catch(async error => {
-      console.error("Dock hover", docked, await capsule2.boundingBox(), await capsule2.evaluate(el => ({
-        events: window.dockEvents, hover: el.matches(":hover"), hidden: document.hidden,
-        focus: el.getRootNode().activeElement?.className, hit: el.getRootNode().elementFromPoint(48, 14)?.className
-      })));
-      throw error;
-    });
+    await capsule2.hover();
+    await panel2.waitFor({ state: "visible" });
     await panel2.locator(".pin").click();
     await worker.evaluate(value => chrome.storage.local.set({ "tp-web-position": value }), position);
     console.log("Global isolated capsule drag, persistence across tabs and ordinary page interaction passed");
@@ -1329,6 +1316,37 @@ async function trialReuse() {
     assert.match(await worker.evaluate(async()=> (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.url),/conversationId=12/);
     assert.match(page.url(),/conversationId=13/,"reuse candidate was navigated instead of focusing the existing target");
     console.log("Existing target tab takes priority over reuse mode");
+
+    // Both 12 and 13 have tabs. The running conversation 11 has none.
+    const originalTabs = context.pages().map(p => p.url()).sort();
+    const targetPanel = target.locator(root + " .panel");
+    await target.locator(root + " .compact").hover();
+    await targetPanel.locator(".pin").click();
+    await targetPanel.locator("[data-mode='tab']").click();
+    await targetPanel.locator(".horizontal [data-filter='running']").click();
+    const brush = targetPanel.locator(".brush");
+    await targetPanel.getByRole("button", { name: "清理 TAB 视图全部 2 条会话（含筛选外，保留标签页）" }).waitFor();
+    assert.equal(await targetPanel.locator(".task-open").count(), 0);
+    assert.equal(await targetPanel.locator("[data-filter='running'] .number-value").textContent(), "1");
+    await brush.click();
+    await waitState(s => s.tasks["12"].dismissedVersion && s.tasks["13"].dismissedVersion &&
+      !s.tasks["11"].dismissedVersion, "TAB brush should retain unopened running task");
+    await targetPanel.locator(".note").filter({ hasText: "已清理 2 条会话" }).waitFor();
+    assert.equal(await brush.isDisabled(), true);
+    await targetPanel.locator("[data-mode='dataagent']").click();
+    await targetPanel.locator("[data-cid='11']").waitFor();
+    const running = (await readState()).tasks["11"];
+    await brush.click();
+    const cleared = await waitState(s => s.tasks["11"].dismissedVersion, "DA brush should clear 11");
+    assert.equal(cleared.tasks["11"].acked, running.acked);
+    assert.equal(cleared.tasks["11"].readRevision, running.readRevision);
+    assert.deepEqual(context.pages().map(p => p.url()).sort(), originalTabs);
+    const stamp = fixture.releaseReply();
+    await waitState(s => s.tasks["11"].pending && s.tasks["11"].replyKey === "message.m" + stamp,
+      "new reply after brush");
+    await targetPanel.locator(".horizontal [data-filter='attention']").click();
+    await targetPanel.locator(".row.attention [data-cid='11']").waitFor();
+    console.log("TAB and DA brush scopes, unfiltered counts, surviving tabs and return on new reply passed");
   } finally {
     await context?.close();
     await new Promise(resolve=>fixture.server.close(resolve));
