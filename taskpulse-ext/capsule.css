@@ -74,7 +74,7 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 }
 .window.symbols .number-symbol:not(:empty) { display: block; }
 .window.symbols .number { font-size: 14px; }
-.panel, .toast {
+.panel, .toast, .return-pill {
   isolation: isolate; border: 0; border-radius: var(--radius); overflow: hidden;
   background: linear-gradient(171deg, rgb(204 235 253 / .20), transparent 54px),
     linear-gradient(154deg, rgb(121 185 215 / .08), transparent 36%, rgb(8 39 58 / .10) 78%, rgb(181 223 244 / .04)), var(--glass-tint);
@@ -88,13 +88,13 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 }
 @media (prefers-reduced-transparency: reduce) {
   :host { --glass-tint: #1d4156; }
-  .panel, .toast { backdrop-filter: none; }
+  .panel, .toast, .return-pill { backdrop-filter: none; }
 }
 .group-head, .task-open, .note, .footer, .settings, .toast-open, .group-mode button {
   text-shadow: 0 1px 2px rgb(0 0 0 / .36);
 }
 .panel { display: flex; flex-direction: column; width: 240px; min-width: 0; }
-.panel::after, .toast::after {
+.panel::after, .toast::after, .return-pill::after {
   content: ""; position: absolute; z-index: 2; inset: 0; border-radius: inherit;
   box-shadow: var(--glass-rim); pointer-events: none;
 }
@@ -168,6 +168,18 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .brush:disabled { opacity: .3; cursor: default; }
 .settings { font-size: 10.5px; color: var(--secondary); }
 .settings:hover { color: var(--ink); }
+.return-pill {
+  --radius: 16px; --glass-tint: rgb(21 55 76 / .92);
+  position: fixed; z-index: 4; pointer-events: auto; height: 32px; padding: 0 10px;
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  color: var(--ink); font-size: 12px; font-weight: 600;
+}
+.return-pill svg { width: 16px; height: 16px; stroke: #a8ddfa; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.return-time { min-width: 25px; padding-left: 6px; border-left: 1px solid var(--line); color: var(--secondary); font-size: 10px; font-variant-numeric: tabular-nums; text-align: center; }
+.return-pill:hover { --glass-tint: #245371; }
+.return-pill:active { --glass-tint: #14334a; }
+.return-pill:disabled { cursor: wait; }
+@media (prefers-reduced-transparency: reduce) { .return-pill { --glass-tint: #15374c; } }
 .toast-stack { position: fixed; top: 14px; right: 14px; width: min(288px, calc(100% - 28px)); z-index: 3; pointer-events: none; }
 .toast { --accent: var(--attention); position: absolute; inset: calc(var(--index, 0) * 44px) 0 auto; height: 64px; text-align: left; pointer-events: auto; animation: toast-in .12s ease-out; transition: opacity .11s ease-out, transform .11s ease-out; }
 .toast.stuck { --accent: var(--stuck); }
@@ -177,6 +189,14 @@ button:focus-visible { outline: 1px solid #94d6f5; outline-offset: -2px; }
 .toast-title, .toast-body { position: absolute; left: 20px; right: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast-open { position: absolute; inset: 0; width: 100%; text-align: left;
   background: linear-gradient(105deg, rgb(5 25 38 / .61), rgb(5 25 38 / .40) 66%, transparent); }
+.toast-later {
+  position: absolute; top: 6px; right: 46px; z-index: 3; height: 24px; padding: 0 8px;
+  border-radius: 12px; color: #e3f4ff; background: rgb(152 211 241 / .13);
+  font-size: 10.5px; white-space: nowrap;
+}
+.toast-later:hover, .toast-later:focus-visible { background: rgb(152 211 241 / .28); color: #fff; }
+.toast:has(.toast-later) .toast-title { right: 135px; }
+.toast[data-dismissing] .toast-later { pointer-events: none; }
 .toast-close { position: absolute; z-index: 3; right: 5px; top: 50%; transform: translateY(calc(-50% - 1.5px));
   width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%;
   /* 「×」字形在自己的 em 框里偏下，补 1.5px 才是视觉居中 */

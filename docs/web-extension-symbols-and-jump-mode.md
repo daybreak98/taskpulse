@@ -1,6 +1,6 @@
 # TaskPulse 网页版扩展：状态符号 / 一键清理 / 复用标签页跳转实现
 
-> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.5**（`data-build = 2026-12-22.5`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
+> 本文件供专家调研、复核使用。对应分支 `feat/web-extension-reuse-jump-symbols`（基于 `fix/web-extension-brush-symbols` / `origin/master` @ `6d40542`），`taskpulse-ext/` 已更新为构建 **v2.2.6**（`data-build = 2026-12-26.1`），相对 master 的本地补丁见 `taskpulse-ext/CHANGELOG-local.md`。
 
 ## 1. 状态符号与一键清理（v2.2.3 / v2.2.4，基线功能）
 
@@ -77,7 +77,14 @@
 - 独立 headless Chromium profile 覆盖实际设置项、单 DataAgent 标签连续切换两个会话、复用采集 leader 后重新选举、已有目标会话优先。
 - 不操作用户前台浏览器，不读取草稿或页面正文，不新增权限。
 
-## 3. 续接检查点（2026-12-22）
+### 2.6 从提醒返回原页与延后提醒（2026-12-26.1）
+
+- 网页提醒在 `tp.open` 中标记 `fromToast`。原标签由后台核对浏览器前台和已验证的发送标签。系统通知走同一条路径。目标已打开时直接聚焦，复用将覆盖原标签时新开。会话行与侧栏仍按原设置跳转。
+- 后台确认落地并校验版本后，`return-worker.js` 在 `storage.session` 中按目标标签记住原标签 ID、目标会话、随机票据和 30 秒有效期。原页面地址仅用于跳转过程中的临时校验。点击时重验前台、会话、有效期和原标签状态，直接激活原标签及所在窗口，保留目标会话。重载或后台重启沿用原到期时间。
+- 普通回复的 `tp.snooze` 绑定回复版本，关闭该次浮层并保留未读，5 分钟后由本地单次闹钟和已有同步流程核对可访问性及回复状态。已读、已移除、新任务和新回复均取消旧提醒。提醒走现有独立事件通道，沿用普通通知的版本确认。重要、失败和计时提醒没有延后入口。
+- 自动化覆盖同页、跨窗口、网页嵌入框、复用保护、关闭原页、路由切换、过期、后台恢复、重复点击和旧提醒取消。浏览器端使用合成会话。
+
+## 3. 续接检查点（2026-12-26）
 
 [PR #20](https://github.com/daybreak98/taskpulse/pull/20) 从 `3fea58b` 继续，保留默认新开、可选复用、单采集者、按回复版本确认和原有请求预算。仅调整独立扩展及其测试、说明。
 

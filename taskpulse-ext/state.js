@@ -143,9 +143,24 @@
     return [kind, task.id, task.agentId, stamp].join("/");
   }
 
+  function hasSnooze(task) {
+    return Boolean(task?.snooze && task.pending && !task.runAt && !task.awaitingReply &&
+      !task.failed && task.snooze.revision === revision(task) && !isDismissed(task));
+  }
+
+  function snoozeReady(state, task, now) {
+    // An unchanged, previously verified reply may no longer be in the hot queue.
+    // Require a recent, accessible list and revalidation after every login boundary.
+    return hasSnooze(task) && canAcknowledge(task) && !state.error &&
+      now - state.listAt <= timing.sourceStale && task.replyVerifiedAt >= evidenceFloor(state, task) &&
+      task.replyVerifiedRevision === task.snooze.revision;
+  }
+
   function localAlertValid(state, event) {
     const task = state.tasks[event?.id];
     if (!task || task.agentId !== event.agentId || isDismissed(task)) return false;
+    if (event.kind === "snooze") return hasSnooze(task) && task.snooze.until === event.stamp &&
+      event.revision === task.snooze.revision;
     if (event.kind === "deadline") return task.deadlineAt === event.stamp && !deadlineSatisfied(task);
     return event.kind === "stuck" && task.status === "stuck" && !task.failed &&
       task.runAt === event.stamp;
@@ -154,6 +169,7 @@
   function localAlertAccessible(state, event) {
     const task = state.tasks[event?.id];
     return localAlertValid(state, event) && taskAccessible(state, task) &&
+      (event.kind !== "snooze" || snoozeReady(state, task, Date.now())) &&
       !state.sourceUnavailable && task.listedAt === state.listAt && !task.listUncertain;
   }
 
@@ -162,6 +178,10 @@
     for (const task of Object.values(state.tasks)) {
       if (!taskAccessible(state, task) || state.sourceUnavailable ||
           task.listedAt !== state.listAt || task.listUncertain || isDismissed(task)) continue;
+      if (task.snooze?.until <= now && now - task.snooze.until < NOTICE_HISTORY && snoozeReady(state, task, now) &&
+          !state.taskAlerts?.[alertIdentity(task, "snooze", task.snooze.until)]) {
+        events.push({ kind: "snooze", stamp: task.snooze.until, title: "稍后提醒 · 回复待处理", task });
+      }
       if (task.deadlineAt && task.deadlineAt <= now && !deadlineSatisfied(task) &&
           (!task.deadlineNotifiedAt || now - task.deadlineNotifiedAt >= 30 * 60_000)) {
         events.push({ kind: "deadline", stamp: task.deadlineAt, title: "任务设定时间已到", task });
@@ -538,6 +558,7 @@
           replies.push(task);
         }
       }
+      if (task.snooze && !hasSnooze(task)) delete task.snooze;
       state.tasks[cid] = task;
     }
 

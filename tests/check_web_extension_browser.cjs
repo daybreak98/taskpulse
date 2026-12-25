@@ -520,11 +520,35 @@ async function trial() {
     await toast.waitFor();
     console.log("Native toast close is large, does not navigate or mark read, and allows the next reply");
 
+    const delayButton = toast.locator(".toast-later");
+    await delayButton.click();
+    await toast.waitFor({ state: "hidden" });
+    const delayed = await waitState(s => s?.tasks["11"]?.snooze?.until > Date.now() &&
+      s.tasks["11"].pending, "snooze holds the exact reply unread");
+    const secondsLeft = (delayed.tasks["11"].snooze.until - Date.now()) / 1000;
+    assert.ok(secondsLeft > 285 && secondsLeft <= 300);
+    assert.ok(await worker.evaluate(async () => !!(await chrome.alarms.get("tp-snooze:11"))));
+    assert.equal(await worker.evaluate(async () =>
+      (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), home);
+    const afterSnooze = fixture.releaseReply();
+    await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + afterSnooze &&
+      !s.tasks["11"].snooze && s.tasks["11"].pending, "new reply supersedes snooze");
+    await toast.waitFor();
+    console.log("Snooze preserves the interrupted page, schedules a five-minute alarm and lets the next reply through");
+
     await toast.click();
     await attention.locator(".number-value").filter({ hasText: /^0$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), existing);
     assert.equal(context.pages().length, 2);
+    const back = other.locator(root + " .return-pill");
+    await back.waitFor({ timeout: 5000 });
+    assert.match(await back.locator(".return-time").textContent(), /^(?:[1-9]|[12][0-9]|30)s$/);
+    assert.ok(await back.evaluate(node => {
+      const a = node.getBoundingClientRect(), b = node.getRootNode().querySelector(".panel").getBoundingClientRect();
+      return a.x >= 0 && a.right <= innerWidth && a.top >= 0 && a.bottom <= innerHeight &&
+        (a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+    }));
     console.log("Single collector, system notification and desktop-style toast jump passed");
 
     // Normal current-version toast navigation must not suppress automatic
@@ -543,7 +567,16 @@ async function trial() {
     assert.equal(await other.locator(root + " .toast").count(), 0);
     console.log("Current-version jump releases its guard; subsequent foreground reply is silently read, latency ms:", Date.now() - secondStamp);
 
-    await page.bringToFront();
+    async function verifyReturnTo(target) {
+      await back.click({ timeout: 5000 });
+      await target.waitForFunction(() => !document.hidden, null, { timeout: 5000 });
+      assert.equal(await worker.evaluate(async () =>
+        (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), target.url());
+      await back.waitFor({ state: "hidden", timeout: 5000 });
+      assert.equal(other.isClosed(), false);
+    }
+    await verifyReturnTo(page);
+    console.log("Native return reached the exact original tab, without closing the reply");
     await toast.waitFor({ state: "hidden" });
     await horizontal.locator(".number.zero").nth(2).waitFor();
     assert.equal(await opacityOf(horizontal), "0.75");
@@ -843,6 +876,10 @@ async function trial() {
     await waitState(s => s?.tasks["11"]?.pending === false, "global toast acknowledged");
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), existing);
+
+    await verifyReturnTo(external2);
+    assert.equal(await external2.locator("#underlying").textContent(), "clicked");
+    console.log("Cross-site toast return preserved the original work document and its unsaved changes");
 
     // Real extension UI: keep a verified unread through a list outage,
     // revalidation, and a subsequent queue outage. Nudge the existing

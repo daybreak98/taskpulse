@@ -33,7 +33,7 @@
   host.id = hostId;
   host.dataset.surface = native ? "native" : side ? "side" : frameMode;
   // 便于排查「不同窗口跑着不同版本」：控制台可查 host.dataset.build
-  host.dataset.build = "2026-12-22.5";
+  host.dataset.build = "2026-12-26.1";
   host.style.setProperty("--pill-long", ui.pill.long + "px");
   host.style.setProperty("--pill-short", ui.pill.short + "px");
   const root = host.attachShadow({ mode: "open" });
@@ -64,6 +64,18 @@
       </section>
     </aside>
     <div class="toast-stack" aria-live="polite" hidden></div>`;
+
+  // The destination owns the control. It must survive disposal of the original toast iframe.
+  const back = element("button", "return-pill");
+  back.type = "button";
+  back.hidden = true;
+  back.setAttribute("aria-label", "返回原页面");
+  back.title = "返回点击提醒前的标签页，保留此会话";
+  back.innerHTML = `<svg aria-hidden="true" viewBox="0 0 18 18"><path d="M7 3.5 2.5 8 7 12.5M3 8h8a4 4 0 0 1 4 4v2"/></svg>
+    <span>返回原页</span><span class="return-time" aria-hidden="true"></span>`;
+  if (native) root.append(back);
+  const remaining = back.querySelector(".return-time");
+  let returnInfo = null, returnTimer = 0, returnEpoch = 0;
 
   const box = root.querySelector(".window");
   const compact = root.querySelector(".compact");
@@ -122,6 +134,7 @@
           box.hidden = toastOnly;
           stack.hidden = frame && !toastOnly || side;
           render();
+          if (native) void refreshReturn();
           if (frame) {
             post({ type: "tp-frame-ready" });
             layoutSurface();
@@ -544,6 +557,57 @@
     }
   }
 
+  function placeReturn() {
+    if (back.hidden || document.hidden || host.hidden) return;
+    const view = ui.viewportSize(window);
+    const w = back.offsetWidth, h = back.offsetHeight;
+    const rect = (expanded ? panel : compact).getBoundingClientRect();
+    const top = !stack.hidden && toasts.length ? 14 + 64 + 44 * (toasts.length - 1) + 8 : 14;
+    let y = Math.max(0, Math.min(view.height - h, top)), x = Math.max(0, view.width - w - 14);
+    if (!box.hidden && x < rect.right + 8 && x + w + 8 > rect.left && y < rect.bottom + 8 && y + h + 8 > rect.top) {
+      if (rect.left >= w + 14) x = rect.left - w - 8;
+      else if (rect.bottom + h + 8 <= view.height) y = rect.bottom + 8;
+      else if (rect.top >= top + h + 8) y = rect.top - h - 8;
+    }
+    back.style.left = Math.round(x) + "px";
+    back.style.top = Math.round(y) + "px";
+  }
+
+  function showReturn(info) {
+    clearTimeout(returnTimer);
+    returnInfo = info?.ticket && info.cid === web.conversationId(location.href) &&
+      info.until > Date.now() ? info : null;
+    back.hidden = !returnInfo || !styled;
+    if (native && hiddenFlag) syncOverlayVisibility();
+    if (!returnInfo) return;
+    back.disabled = false;
+    remaining.textContent = Math.ceil((info.until - Date.now()) / 1000) + "s";
+    placeReturn();
+    // Absolute expiry includes time spent in a background tab or a throttled renderer.
+    returnTimer = setTimeout(() => showReturn(info), Math.min(1000, Math.max(1, info.until - Date.now())));
+  }
+
+  async function refreshReturn() {
+    if (!native || !alive()) return;
+    const epoch = ++returnEpoch;
+    const info = await request("tp.return.peek").catch(() => null);
+    if (epoch === returnEpoch) showReturn(info);
+  }
+
+  back.addEventListener("click", async event => {
+    event.stopPropagation();
+    if (!event.isTrusted || !returnInfo || document.hidden) return;
+    const info = returnInfo;
+    if (info.until <= Date.now()) return showReturn(null);
+    clearTimeout(returnTimer);
+    back.disabled = true;
+    const epoch = ++returnEpoch;
+    const result = await request("tp.return.use", { ticket: info.ticket }).catch(() => null);
+    if (epoch !== returnEpoch) return;
+    if (result?.retry || !result) return void refreshReturn();
+    showReturn(null);
+  });
+
   function layoutSurface() {
     if (!styled || host.hidden) return;
     if (toastOnly) {
@@ -554,6 +618,7 @@
       return;
     }
     if (side || !frameGeometryReady) return;
+    if (native && hiddenFlag) { placeReturn(); return; }
     const { width: w, height: h } = frame ? viewport : ui.viewportSize(window);
     // Measure natural row height, not the previously constrained scroll area.
     // This lets the panel shrink on filter changes and prevents resize loops.
@@ -570,19 +635,28 @@
     setRect(panel, layout.panel);
     Object.assign(box.style, { left: (frame ? 0 : layout.left) + "px", top: (frame ? 0 : layout.top) + "px",
       right: "auto", width: layout.width + "px", height: layout.height + "px" });
+    if (native) placeReturn();
     if (frame) {
       const key = JSON.stringify([layout.width, layout.height, expanded, panelHeight]);
       if (key !== lastSize) { lastSize = key; post({ type: "tp-frame-size", expanded, panelHeight }); }
     }
   }
 
+  function syncOverlayVisibility() {
+    // A system-notification click can offer a return without reopening a hidden capsule.
+    if (native) {
+      box.hidden = stack.hidden = !styled || hiddenFlag;
+      host.hidden = !web.conversationPage(location.href) || (hiddenFlag && back.hidden);
+    } else host.hidden = !side && hiddenFlag;
+  }
+
   function render() {
     if (native && !document.hidden && web.conversationPage(location.href) && !host.isConnected)
       document.documentElement.append(host);
     // The explicitly opened browser side panel is independent of the floating overlay.
-    host.hidden = (!side && hiddenFlag) || (native && !web.conversationPage(location.href));
+    syncOverlayVisibility();
     if (toastOnly) { reconcileSticky(); layoutSurface(); return; }
-    if (document.hidden || host.hidden) {
+    if (document.hidden || host.hidden || native && hiddenFlag) {
       if (panelClock !== null) { clearInterval(panelClock); panelClock = null; }
       return;
     }
@@ -832,8 +906,29 @@
       if (event.isTrusted) closeToast(task, key);
     });
     button.append(open, close);
-    open.addEventListener("click", async () => {
-      const result = await command("tp.open", task, { intent: task.eventKey ? "row" : "notice" });
+    if (!important && !task.eventKey && !task.failed) {
+      const later = element("button", "toast-later", "5 分钟后提醒");
+      later.type = "button";
+      later.title = "保留未读，提前查看或收到新回复后自动取消";
+      later.setAttribute("aria-label", "5 分钟后提醒 · " + title);
+      later.addEventListener("click", async event => {
+        event.stopPropagation();
+        if (!event.isTrusted || later.disabled) return;
+        later.disabled = true;
+        const result = await request("tp.snooze", { id: task.id, revision: task.revision }).catch(() => null);
+        if (result?.ok) removeToast(key);
+        else {
+          later.disabled = false;
+          later.textContent = "未设置 · 重试";
+        }
+      });
+      button.append(later);
+    }
+    open.addEventListener("click", async event => {
+      if (!event.isTrusted) return;
+      const result = await command("tp.open", task, {
+        intent: task.eventKey && !task.snoozed ? "row" : "notice", fromToast: true
+      });
       // Important replies are removed by durable acknowledgment, not by
       // a click response alone. A failed or deferred jump remains retryable.
       if (!important && (task.eventKey ? result?.ok : rules.mayDismissNotice(result))) {
@@ -883,7 +978,8 @@
         rules.toastClosed(saved, event.id, event.eventKey, event.key)) return;
     const task = saved.tasks[event.id];
     showToast({ id: task.id, name: task.name, revision: event.revision, eventKey: event.eventKey,
-      alertKey: event.key, title: event.title, failed: true }, duration, saved);
+      alertKey: event.key, title: event.title, snoozed: event.kind === "snooze",
+      failed: event.kind !== "snooze" }, duration, saved);
   }
 
   const toastSeen = new Set();
@@ -970,7 +1066,13 @@
     render();
   }).catch(() => {});
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (native && msg?.kind === "tp.return.refresh") {
+      void refreshReturn();
+      reply({ ok: true });
+      return false;
+    }
     if (native && msg?.kind === "tp.route") {
+      if (returnInfo && returnInfo.cid !== web.conversationId(location.href)) showReturn(null);
       ensureStyle();
       render();
       reply({ ok: true });
@@ -1050,6 +1152,10 @@
   function resumeSurface() {
     if (!alive() || document.hidden) return;
     ensureStyle();
+    if (native && returnInfo) {
+      showReturn(returnInfo);
+      void refreshReturn();
+    }
     render();
   }
   document.addEventListener("visibilitychange", resumeSurface);

@@ -3368,7 +3368,7 @@ test("rows, isolated toasts, the side panel and system notices share both open m
       await app.deliver(report(now, row()));
       await app.deliver(replyReport(now + 5000, now + 1000, "A"));
       const revision = exactRevision(app), original = app.tabs[0];
-      const msg = { kind: "tp.open", id, revision, intent: entry === "toast" ? "notice" : "row" };
+      const msg = { kind: "tp.open", id, revision, fromToast: entry === "toast", intent: entry === "toast" ? "notice" : "row" };
       let sender = app.sender;
       if (entry === "toast") {
         app.chrome.permissions = { contains: async () => true };
@@ -3391,11 +3391,149 @@ test("rows, isolated toasts, the side panel and system notices share both open m
       } else {
         assert.equal((await app.send(msg, sender)).ok, true, entry + "/" + mode);
       }
-      assert.equal(app.tabs.length, count + Number(mode === "newtab"));
-      assert.equal(original.url, mode === "reuse" ? web.conversationUrl(id, agent) : web.page);
+      // Only the OS notification in this fixture starts on the sole reusable DA tab.
+      const reused = mode === "reuse" && entry !== "notification";
+      assert.equal(app.tabs.length, count + Number(!reused));
+      assert.equal(original.url, reused ? web.conversationUrl(id, agent) : web.page);
       assert.equal(app.tabs.find(tab => tab.active).url, web.conversationUrl(id, agent));
       assert.equal(currentTask(app).readRevision, revision);
       assert.equal(app.notices.size, 0);
+    }
+  }
+});
+
+async function returnFixture(mode = "newtab") {
+  const app = worker({ local: { [ui.keys.openMode]: mode, [ui.keys.enabled]: true } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "return-A"));
+  const toast = { kind: "tp.open", intent: "notice", fromToast: true, id, revision: exactRevision(app) };
+  return { app, toast };
+}
+const returnPage = tab => ({ id: "unit", frameId: 0, tab: { ...tab }, url: tab.url });
+const peekReturn = (app, tab) => app.send({ kind: "tp.return.peek" }, returnPage(tab));
+const useReturn = (app, tab, ticket) => app.send({ kind: "tp.return.use", ticket }, returnPage(tab));
+
+test("web toast reserves its sender even in reuse mode, returns to the exact tab once and leaves the target open", async () => {
+  for (const mode of ["newtab", "reuse"]) {
+    const { app, toast } = await returnFixture(mode);
+    const source = app.tabs[0], start = source.url;
+    assert.equal((await app.send(toast)).ok, true);
+    const target = app.tabs.find(t => t.active);
+    assert.notEqual(target.id, source.id);
+    assert.equal(source.url, start);
+    assert.equal(currentTask(app).pending, false);
+    const ret = await peekReturn(app, target);
+    assert.ok(ret.ticket);
+    assert.equal(ret.until, now + 35000);
+    assert.equal(ret.sourceId, undefined);
+    assert.equal((await useReturn(app, source, ret.ticket)).ok, false);
+    assert.equal((await useReturn(app, target, "invalid")).ok, false);
+    app.setClock(now + 34999);
+    const hits = await Promise.all([useReturn(app, target, ret.ticket), useReturn(app, target, ret.ticket)]);
+    assert.equal(hits.filter(r=>r.ok).length, 1);
+    assert.equal(app.tabs.length, 2);
+    assert.ok(source.active && !target.active);
+    assert.equal((await peekReturn(app, target)).ticket, undefined);
+  }
+});
+
+test("ordinary webpage toast can return across windows after a worker restart without storing the work URL", async () => {
+  const { app, toast } = await returnFixture();
+  const work = { id: 21, windowId: 2, url: "https://example.com/work?draft=private", status: "complete", active: true };
+  app.tabs.push(work);
+  app.setFocusedWindow(2);
+  app.tabs[0].url = web.conversationUrl(id, agent);
+  app.chrome.permissions = { contains: async () => true };
+  const registration = await app.send({ kind: "tp.surface.register" }, returnPage(work));
+  const sender = { id: "unit", frameId: 3, tab: work, url: "surface.html" };
+  assert.equal((await app.send({ ...toast, token: registration.token }, sender)).ok, true);
+  const ret = await peekReturn(app, app.tabs[0]);
+  assert.ok(ret.ticket);
+  assert.ok(!JSON.stringify(app.session.data).includes("draft=private"));
+  const resumed = worker({ local: app.local.data, session: app.session.data });
+  resumed.tabs.splice(0, resumed.tabs.length, ...app.tabs);
+  resumed.setClock(now + 25000);
+  assert.equal((await peekReturn(resumed, resumed.tabs[0])).until, ret.until);
+  assert.equal((await useReturn(resumed, resumed.tabs[0], ret.ticket)).ok, true);
+  assert.equal((await resumed.chrome.windows.getLastFocused()).id, 2);
+  assert.equal(work.url, "https://example.com/work?draft=private");
+});
+
+test("return is bound to landing, source, expiry and current foreground; no row or failed-jump ticket", async () => {
+  for (const reason of ["timeout", "removed", "moved", "other", "background", "row", "failed", "same"]) {
+    const { app, toast } = await returnFixture();
+    if (reason === "row") Object.assign(toast, { fromToast: false, intent: "row" });
+    if (reason === "failed") app.chrome.windows.update = async () => ({ focused: false });
+    if (reason === "same") app.tabs[0].url = web.conversationUrl(id, agent);
+    const result = await app.send(toast);
+    assert.equal(result.ok, reason !== "failed");
+    const target = app.tabs.find(t => t.active);
+    const ret = await peekReturn(app, target);
+    if (["row", "failed", "same"].includes(reason)) {
+      assert.equal(ret.ticket, undefined, reason);
+      continue;
+    }
+    assert.ok(ret.ticket, reason);
+    if (reason === "timeout") app.setClock(ret.until);
+    if (reason === "removed") app.tabs.splice(0,1);
+    if (reason === "moved") {
+      app.tabs[0].url = web.conversationUrl("999", agent);
+      for (const listener of app.chrome.tabs.onUpdated.listeners) listener(7, { url: app.tabs[0].url });
+    }
+    if (reason === "other") target.url = web.conversationUrl("888", agent);
+    if (reason === "background") target.active = false;
+    assert.equal((await useReturn(app, target, ret.ticket)).ok, false, reason);
+    assert.equal(app.tabs.some(t => t.id === 7 && t.active), false);
+  }
+});
+
+test("snoozing a reply preserves unread and schedules a single local reminder at five minutes", async () => {
+  const { app, toast } = await returnFixture();
+  const timers = [];
+  app.chrome.alarms.create = async (name, options) => timers.push({name, ...options});
+  const msg = {kind:"tp.snooze", id, revision:toast.revision};
+  const due = now + 305000;
+  assert.equal((await app.send(msg)).ok, true);
+  assert.ok(currentTask(app).pending);
+  assert.equal(currentTask(app).closedToastRevision, toast.revision);
+  assert.equal(app.notices.size, 0);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].when, due);
+  assert.equal((await app.send(msg)).ok, false);
+  const restored = worker({local:app.local.data, session:app.session.data});
+  await restored.deliver(replyReport(due - 1, now + 1000, "return-A"));
+  assert.equal(restored.notices.size,0);
+  restored.setClock(due);
+  for (const f of restored.chrome.alarms.onAlarm.listeners) f({name: timers[0].name});
+  await until(()=>restored.notices.size===1);
+  const event = Object.values(restored.local.data[web.keys.state].taskAlerts)[0];
+  assert.equal(event.kind,"snooze");
+  assert.equal(event.revision,toast.revision);
+  await restored.deliver(replyReport(due+4000,now+1000,"return-A"));
+  assert.equal(restored.notices.size,1);
+  assert.equal(Object.keys(restored.local.data[web.keys.state].taskAlerts).length,1);
+  assert.ok(currentTask(restored).pending);
+  assert.equal((await restored.send(toast)).ok,true);
+  assert.equal(restored.notices.size,0);
+});
+
+test("a snoozed reminder cannot resurface after read, dismissal, next reply, new work or loss of access", async () => {
+  for(const reason of ["read","dismiss","newer","busy","denied"]) {
+    const {app,toast}=await returnFixture();
+    const msg={kind:"tp.snooze",id,revision:toast.revision};
+    assert.equal((await app.send({...msg,revision:toast.revision+"-other"})).ok,false);
+    assert.equal((await app.send(msg)).ok,true);
+    const due=now+305000;
+    if(reason==="read") await app.send({kind:"tp.check",id,revision:toast.revision,checked:true});
+    if(reason==="dismiss") await app.send({kind:"tp.dismiss",id,version:rules.displayVersion(currentTask(app))});
+    if(reason==="newer") await app.deliver(replyReport(due, due-2000, "B"));
+    else if(reason==="busy") await app.deliver(report(due,row(due-2000),{busy:true}));
+    else if(reason==="denied") await app.deliver({at:due,error:"HTTP 403"});
+    else await app.deliver(replyReport(due, now+1000,"return-A"));
+    assert.ok(![...app.notices.keys()].some(k=>k.startsWith("tp-local:snooze")),reason);
+    if(reason==="newer") {
+      assert.ok(app.notices.has("tp-reply:"+exactRevision(app)));
+      assert.equal((await app.send(msg)).ok,false);
     }
   }
 });

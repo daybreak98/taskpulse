@@ -1,5 +1,5 @@
 // Manifest V3 service worker. Collection stays in one DataAgent tab.
-importScripts("config.js", "state.js", "ui-rules.js", "surface-worker.js");
+importScripts("config.js", "state.js", "ui-rules.js", "surface-worker.js", "return-worker.js");
 
 const web = globalThis.TaskPulseWeb;
 const rules = globalThis.TaskPulseState;
@@ -10,6 +10,7 @@ let recentDaLane = Promise.resolve();
 const ALARM = "tp-web-sync";
 const REPLY_NOTICE = "tp-reply:";
 const LOCAL_NOTICE = "tp-local:";
+const SNOOZE_ALARM = "tp-snooze:";
 const closeTickets = new Map();
 const deliveryReceipts = new Set();
 const contentFiles = chrome.runtime.getManifest().content_scripts[0].js;
@@ -657,7 +658,7 @@ async function syncLocalAlerts(state) {
   for (const event of events) {
     const task = state.tasks[event.id];
     if (event.kind === "deadline") task.deadlineNotifiedAt = now;
-    else task.stuckAlertPhase = event.stamp;
+    else if (event.kind === "stuck") task.stuckAlertPhase = event.stamp;
     alerts[event.key] = event;
     changed = true;
   }
@@ -844,7 +845,7 @@ function waitForLanding(tabId, id) {
   });
 }
 
-async function focusConversation(cid, agentId, revision) {
+async function focusConversation(cid, agentId, revision, keepTabId) {
   const newGuard = () => ({ cid, revision, token: crypto.randomUUID(), at: Date.now() });
   let triedExisting = false;
   for (const candidate of await pages()) {
@@ -893,7 +894,8 @@ async function focusConversation(cid, agentId, revision) {
 
   if (await getOpenMode() === "reuse") {
     const candidate = await pickRecentDataAgentTab();
-    if (candidate) {
+    // Preserve the interrupted page and its draft, even when reuse is enabled.
+    if (candidate && candidate.id !== keepTabId) {
       const actual = await chrome.tabs.get(candidate.id).catch(() => null);
       if (reusableDataAgentTab(actual)) {
         const previous = jumpTabs.get(actual.id), guard = newGuard();
@@ -940,7 +942,7 @@ async function focusConversation(cid, agentId, revision) {
   return null;
 }
 
-async function openTask(id, revision, allowSavedId = false, intent = "row") {
+async function openTask(id, revision, allowSavedId = false, intent = "row", interruption = null) {
   if (!web.id(id) || typeof revision !== "string" || revision.split("/")[0] !== id) return { ok: false };
   const fromNotice = allowSavedId || intent === "notice";
   const jobKey = revision + (fromNotice ? "/notice" : "/row");
@@ -948,6 +950,8 @@ async function openTask(id, revision, allowSavedId = false, intent = "row") {
   if (jobs.has(jobKey)) return jobs.get(jobKey);
   opening.set(id, jobs);
 
+  // Capture before the navigation queue can change the active tab. Never accept a source ID from message data.
+  const sourceAtClick = interruption ? returns.capture(interruption.tabId).catch(() => null) : null;
   const job = navigationLane.then(async () => {
     await jumpReady;
     const state = await getState();
@@ -955,10 +959,11 @@ async function openTask(id, revision, allowSavedId = false, intent = "row") {
     if (state.authBlocked || rules.authError(state.error) ||
         task && !rules.taskAccessible(state, task) || !task && !allowSavedId) return { ok: false };
     const agentId = web.id(revision.split("/")[1]) || task?.agentId;
-    const landing = await focusConversation(id, agentId, revision);
+    const source = await sourceAtClick;
+    const landing = await focusConversation(id, agentId, revision, source?.id);
     if (!landing) return { ok: false };
     const { tabId, guard, previous } = landing;
-    return serialize(async () => {
+    const result = await serialize(async () => {
       const fresh = await getState();
       const current = fresh.tasks[id];
       // Landing happened outside the state lane. Revalidate immediately
@@ -1004,6 +1009,9 @@ async function openTask(id, revision, allowSavedId = false, intent = "row") {
       // only its own notification. A genuine later visit can release it.
       return { ok: true, clearNotice: true };
     });
+    // A missing source or a session-storage failure cannot undo a confirmed reply.
+    if (result.ok && source) await returns.offer(source, tabId, id, agentId).catch(info);
+    return result;
   });
   jobs.set(jobKey, job);
   navigationLane = job.catch(() => {});
@@ -1175,13 +1183,33 @@ async function closeWebToast(msg) {
   return { ok: true };
 }
 
+async function snoozeReply(msg) {
+  if (!web.id(msg.id) || typeof msg.revision !== "string") return { ok: false };
+  const state = await getState(), task = state.tasks[msg.id];
+  if (!task?.pending || rules.revision(task) !== msg.revision || rules.isDismissed(task) ||
+      rules.armedImportant(task) || rules.toastClosed(state, task.id, msg.revision) ||
+      !rules.taskAccessible(state, task) || !rules.canAcknowledge(task) ||
+      task.replyVerifiedRevision !== msg.revision || state.sourceUnavailable || state.error ||
+      task.listedAt !== state.listAt || task.failed) return { ok: false };
+  const until = Date.now() + 5 * 60_000;
+  task.snooze = { revision: msg.revision, until };
+  task.closedToastRevision = msg.revision;
+  // The ordinary notification may still be in the retry outbox. The delayed one has its own exact ID.
+  if (state.outbox) delete state.outbox[msg.revision];
+  await chrome.alarms.create(SNOOZE_ALARM + task.id, { when: until });
+  await saveState(state);
+  await chrome.notifications.clear(REPLY_NOTICE + msg.revision).catch(info);
+  return { ok: true, until };
+}
+
 function taskMenuAction(msg, sender) {
+  if (msg.kind === "tp.snooze") return serialize(() => snoozeReply(msg));
   if (msg.kind === "tp.toast.close") return serialize(() => closeWebToast(msg));
   if (msg.kind === "tp.close.preview") return serialize(() => previewClose(sender));
   if (msg.kind === "tp.close.execute") return serialize(() => executeClose(msg, sender));
   return serialize(() => configureTask(msg));
 }
-const taskMenuKinds = ["tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute", "tp.toast.close"];
+const taskMenuKinds = ["tp.snooze", "tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute", "tp.toast.close"];
 
 async function userVisit(id, sender, visitAt) {
   await jumpReady;
@@ -1220,7 +1248,8 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings", "tp.clear", ...taskMenuKinds].includes(msg.kind)) {
       reply = surfaces.validate(sender, msg.token).then(allowed => {
         if (!allowed) return { ok: false, surfaceInvalid: true };
-        if (msg.kind === "tp.open") return openTask(msg.id, msg.revision, false, msg.intent);
+        if (msg.kind === "tp.open") return openTask(msg.id, msg.revision, false, msg.intent,
+          msg.fromToast && allowed.mode === "frame" ? { tabId: allowed.tabId } : null);
         if (msg.kind === "tp.check") return serialize(() => markChecked(msg.id, msg.revision, msg.checked));
         if (msg.kind === "tp.dismiss") return serialize(() => dismissTask(msg.id, msg.version));
         if (msg.kind === "tp.clear") return serialize(() => dismissTasks(msg.items));
@@ -1244,7 +1273,10 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.kind === "tp.activity") reply = relayActivity(msg, sender);
   if (msg.kind === "tp.visibility") reply = collectorVisibility(msg, sender);
   if (msg.kind === "tp.settings") reply = chrome.runtime.openOptionsPage().then(() => ({ ok: true }));
-  if (msg.kind === "tp.open") reply = openTask(msg.id, msg.revision, false, msg.intent);
+  if (msg.kind === "tp.open") reply = openTask(msg.id, msg.revision, false, msg.intent,
+    msg.fromToast ? { tabId: sender.tab.id } : null);
+  if (msg.kind === "tp.return.peek") reply = returns.peek(sender);
+  if (msg.kind === "tp.return.use") reply = returns.use(sender, msg.ticket);
   if (msg.kind === "tp.check") reply = serialize(() => markChecked(msg.id, msg.revision, msg.checked));
   if (msg.kind === "tp.dismiss") reply = serialize(() => dismissTask(msg.id, msg.version));
   if (msg.kind === "tp.clear") reply = serialize(() => dismissTasks(msg.items));
@@ -1288,9 +1320,8 @@ chrome.notifications.onClicked.addListener(id => {
     void (async () => {
       const state = await getState(), event = state.taskAlerts?.[id.slice(LOCAL_NOTICE.length)];
       if (!event || !rules.localAlertAccessible(state, event)) return;
-      // Clock/stuck events are deliberate row visits, not read tickets
-      // for a future reply. An obsolete version is still fenced by openTask.
-      const result = await openTask(event.id, event.revision, false, "row");
+      // A snooze belongs to one exact reply. Deadline and stuck events remain row visits.
+      const result = await openTask(event.id, event.revision, false, event.kind === "snooze" ? "notice" : "row", {});
       if (result?.ok) await chrome.notifications.clear(id);
     })().catch(info);
     return;
@@ -1299,7 +1330,7 @@ chrome.notifications.onClicked.addListener(id => {
   const revision = id.slice(REPLY_NOTICE.length);
   // Start the navigation immediately, so opening protects this conversation
   // even if recording the delivery has to wait for the state lane.
-  const navigation = openTask(revision.split("/")[0], revision, true);
+  const navigation = openTask(revision.split("/")[0], revision, true, "notice", {});
   void recordDelivery(id).catch(info);
   void navigation.then(result => {
     if (rules.mayDismissNotice(result)) return chrome.notifications.clear(id);
@@ -1319,10 +1350,17 @@ function wake(install = false) {
 chrome.runtime.onInstalled.addListener(() => { wake(true); surfaces.install(); });
 chrome.runtime.onStartup.addListener(() => { wake(); surfaces.install(); });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === ALARM) wake();
+  if (alarm.name === ALARM) {
+    wake();
+    void returns.invalidate().catch(info);
+  }
+  if (alarm.name.startsWith(SNOOZE_ALARM)) {
+    void serialize(async () => syncNotices(await getState())).catch(info);
+  }
 });
 
 chrome.tabs.onUpdated.addListener((id, change) => {
+  if (change.url || change.discarded) void returns.invalidate(id, change.url).catch(info);
   if (change.groupId !== undefined || change.url || change.status === "complete") surfaces.scheduleGroups();
   if (!(change.url || change.discarded !== undefined || change.frozen !== undefined || change.status === "complete")) return;
   focusEpoch++;
@@ -1357,6 +1395,7 @@ chrome.tabs.onUpdated.addListener((id, change) => {
   })().catch(info);
 });
 chrome.tabs.onRemoved.addListener(id => {
+  void returns.invalidate(id).catch(info);
   focusEpoch++;
   void forgetRecentDaTab(id).catch(info);
   const guard = jumpTabs.get(id);
@@ -1453,4 +1492,5 @@ chrome.action.onClicked.addListener(tab => {
 });
 
 // Instantiate last: keep the original listener order for navigation and tests.
+const returns = globalThis.TaskPulseReturnWorker.create({ signal, foregroundPage, matchesConversation, focusTab });
 const surfaces = globalThis.TaskPulseSurfaceWorker.create({ web, rules, signal, getState });
