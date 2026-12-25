@@ -2,6 +2,13 @@
 <title>TaskPulse 设置</title><link rel="stylesheet" href="options.css"></head><body><main>
 <header><img src="icon.png" alt=""><div><h1>TaskPulse</h1><p>浏览器任务监控 · WEB</p></div></header>
 <section><h2>全网页悬浮胶囊</h2><p>在普通 HTTP/HTTPS 网页显示胶囊和回复提示。任务数据只在扩展自己的隔离界面渲染。启用时由浏览器请求网页访问权限。</p><button id="global" type="button">启用全网页显示</button><p id="status" role="status"></p></section>
-<section><h2>显示与分组</h2><p>胶囊与面板空白处支持拖动。DA / TAB 按钮切换平台分组与原生标签组。</p><button id="reset" type="button">恢复胶囊默认位置</button><button id="group" type="button">切换为标签组</button></section>
+<section><h2>显示与分组</h2><p>胶囊与面板空白处支持拖动。DA / TAB 按钮切换平台分组与原生标签组。</p><button id="reset" type="button">恢复胶囊默认位置</button><button id="group" type="button">切换为标签组</button><button id="show" type="button">重新显示胶囊</button></section>
+<section><h2>状态符号</h2>
+<p>胶囊默认只显示数字。蓝色表示正在运行，黄色表示回复待处理，红色表示需要关注。</p>
+<label class="toggle"><input id="symbols-enabled" type="checkbox" aria-controls="symbol-editor"> 在胶囊数字上方显示状态符号</label>
+<div id="symbol-editor" hidden><p>每种颜色可自定义最多两个可见字符，留空即隐藏。</p>
+<div class="symbol-rows"><label class="symbol-row"><span class="chip running" id="chip-running">↻</span><span class="symbol-label">蓝色 · 运行中 / 思考中</span><input id="symbol-running" type="text" value="↻" autocomplete="off" spellcheck="false" aria-label="运行中状态符号"></label><label class="symbol-row"><span class="chip attention" id="chip-attention">💬</span><span class="symbol-label">黄色 · 已回复，待处理</span><input id="symbol-attention" type="text" value="💬" autocomplete="off" spellcheck="false" aria-label="待处理状态符号"></label><label class="symbol-row"><span class="chip stuck" id="chip-stuck">⚠</span><span class="symbol-label">红色 · 疑似阻塞 / 需关注</span><input id="symbol-stuck" type="text" value="⚠" autocomplete="off" spellcheck="false" aria-label="阻塞状态符号"></label></div><button id="symbols-reset" type="button">恢复默认符号</button></div>
+<p id="symbols-status" role="status"></p></section>
+<section><h2>会话跳转</h2><label class="option-row" for="open-mode"><span>目标会话未打开时</span><select id="open-mode" aria-describedby="open-mode-help"><option value="newtab">新开标签页（默认）</option><option value="reuse">复用最近的 DataAgent 标签页</option></select></label><p id="open-mode-help">目标会话已打开时始终优先切换到已有标签。点击提醒时保留当前标签，跳转后可在 30 秒内返回原页。复用模式会在最近使用的 DataAgent 标签中整页导航，未发送草稿与滚动位置可能丢失；固定标签可复用，正在播放声音的标签会跳过。</p><p id="open-mode-status" role="status"></p></section>
 <section><h2>采集</h2><p>保留至少一个已登录的 DataAgent 页面。活跃任务快速确认，空闲会话低频采集。浏览器特殊页面可用侧栏或系统通知。</p><button id="dataagent" type="button">打开 DataAgent</button></section>
 </main><script src="config.js"></script><script src="ui-rules.js"></script><script src="options.js"></script></body></html>

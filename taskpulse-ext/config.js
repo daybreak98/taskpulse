@@ -56,9 +56,12 @@
       activeList: 5_000, hot: 2_000, idle: 60_000, hotWindow: 20_000,
       settleFast: 12_000, settleSlow: 90_000, queueBudget: 6, watch: 24,
       coldIdle: 300_000, pressureBase: 30_000, pressureMax: 300_000,
+      // 用户离开浏览器后不再逐会话采集：只保留低频列表哨兵，
+      // 列表显示有变化时才补查对应会话。
+      userIdle: 1_800_000, idleAudit: 0, idleQueueBudget: 0,
       budgetWindow: 2_000, requestBurst: 12, round: 10_000, request: 4_000,
       queueStale: 120_000, sourceStale: 180_000
     },
-    keys: { state: "tp-web-state-v1", leader: "tp-web-leader-v1", opened: "tp-web-opened-conversations-v1" }
+    keys: { state: "tp-web-state-v1", leader: "tp-web-leader-v1", opened: "tp-web-opened-conversations-v1", lastInput: "tp-web-last-input" }
   };
 })();

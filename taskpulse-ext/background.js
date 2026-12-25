@@ -1,11 +1,16 @@
 // Manifest V3 service worker. Collection stays in one DataAgent tab.
-importScripts("config.js", "state.js", "ui-rules.js", "surface-worker.js");
+importScripts("config.js", "state.js", "ui-rules.js", "surface-worker.js", "return-worker.js");
 
 const web = globalThis.TaskPulseWeb;
 const rules = globalThis.TaskPulseState;
+const ui = globalThis.TaskPulseUI;
+const RECENT_DA_TABS_KEY = "tp-web-recent-da-tabs-v1";
+const RECENT_DA_LIMIT = 16;
+let recentDaLane = Promise.resolve();
 const ALARM = "tp-web-sync";
 const REPLY_NOTICE = "tp-reply:";
 const LOCAL_NOTICE = "tp-local:";
+const SNOOZE_ALARM = "tp-snooze:";
 const closeTickets = new Map();
 const deliveryReceipts = new Set();
 const contentFiles = chrome.runtime.getManifest().content_scripts[0].js;
@@ -47,7 +52,8 @@ async function forgetJump(tabId, protectOpening = false, expectedToken) {
 // tab. If it may actually have landed, keep the guard until a genuine visit.
 async function abandonJump(tabId, guard, previous) {
   const actual = await chrome.tabs.get(tabId).catch(() => null);
-  if (actual?.active && web.conversationId(actual.url) === guard.cid) return;
+  if (actual?.active && (web.conversationId(actual.url) === guard.cid ||
+      web.conversationId(actual.pendingUrl) === guard.cid)) return;
   if (jumpTabs.get(tabId)?.token !== guard.token) return;
   if (previous) await rememberJump(tabId, previous);
   else await forgetJump(tabId, false, guard.token);
@@ -78,6 +84,124 @@ const isUsable = tab => !!tab?.url && tab.status === "complete" &&
   (!tab.pendingUrl || tab.pendingUrl === tab.url) && !tab.discarded && !tab.frozen;
 const isReady = tab => isPage(tab) && isUsable(tab);
 const pages = () => chrome.tabs.query({ url: web.match });
+
+function normalizeRecentDaTabs(value) {
+  const raw = value && typeof value === "object" ? value : {};
+  const ids = list => Array.isArray(list) ? [...new Set(list.filter(id =>
+    Number.isSafeInteger(id) && id > 0))].slice(0, RECENT_DA_LIMIT) : [];
+  const windows = {};
+  if (raw.windows && typeof raw.windows === "object" && !Array.isArray(raw.windows)) {
+    for (const [key, list] of Object.entries(raw.windows)) {
+      if (!/^[1-9]\d*$/.test(key)) continue;
+      const clean = ids(list);
+      if (clean.length) windows[key] = clean;
+    }
+  }
+  return {
+    focusedWindowId: Number.isSafeInteger(raw.focusedWindowId) && raw.focusedWindowId > 0 ? raw.focusedWindowId : 0,
+    global: ids(raw.global),
+    windows
+  };
+}
+
+async function getRecentDaTabs() {
+  const saved = await chrome.storage.session.get(RECENT_DA_TABS_KEY).catch(() => null);
+  return normalizeRecentDaTabs(saved?.[RECENT_DA_TABS_KEY]);
+}
+
+function mutateRecentDaTabs(mutator) {
+  const result = recentDaLane.then(async () => {
+    const state = await getRecentDaTabs();
+    await mutator(state);
+    await chrome.storage.session.set({ [RECENT_DA_TABS_KEY]: normalizeRecentDaTabs(state) });
+  });
+  recentDaLane = result.catch(info);
+  return result;
+}
+
+async function rememberRecentDaTab(tab) {
+  if (!isReady(tab)) return false;
+  const id = tab.id, windowId = tab.windowId;
+  if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(windowId) || windowId <= 0) return false;
+  await mutateRecentDaTabs(state => {
+    const front = (list, value) => [value, ...(list || []).filter(item => item !== value)].slice(0, RECENT_DA_LIMIT);
+    state.global = front(state.global, id);
+    state.windows[String(windowId)] = front(state.windows[String(windowId)], id);
+  });
+  return true;
+}
+
+async function forgetRecentDaTab(tabId) {
+  if (!Number.isSafeInteger(tabId) || tabId <= 0) return;
+  await mutateRecentDaTabs(state => {
+    state.global = state.global.filter(id => id !== tabId);
+    for (const key of Object.keys(state.windows)) {
+      state.windows[key] = state.windows[key].filter(id => id !== tabId);
+      if (!state.windows[key].length) delete state.windows[key];
+    }
+  });
+}
+
+async function setRecentFocusedWindow(windowId) {
+  if (!Number.isSafeInteger(windowId) || windowId <= 0) return;
+  await mutateRecentDaTabs(state => { state.focusedWindowId = windowId; });
+}
+
+async function getOpenMode() {
+  const saved = await chrome.storage.local.get(ui.keys.openMode).catch(() => null);
+  return ui.openMode(saved?.[ui.keys.openMode]);
+}
+
+function reusableDataAgentTab(tab) {
+  return isReady(tab) && tab.audible !== true && !jumpTabs.has(tab.id) &&
+    !opening.has(web.conversationId(tab.url));
+}
+
+async function pickRecentDataAgentTab() {
+  await jumpReady;
+  const [available, recent, focused] = await Promise.all([
+    pages(), getRecentDaTabs(), chrome.windows.getLastFocused({}).catch(() => null)
+  ]);
+  const candidates = available.filter(isReady);
+  const byId = new Map(candidates.map(tab => [tab.id, tab]));
+  const ordered = [], seen = new Set();
+  const push = tab => {
+    if (!tab || seen.has(tab.id) || !reusableDataAgentTab(tab)) return;
+    seen.add(tab.id);
+    ordered.push(tab);
+  };
+  // 1. The active DataAgent tab in the currently focused window.
+  const preferredWindowId = focused?.focused && Number.isSafeInteger(focused.id) ?
+    focused.id : recent.focusedWindowId;
+  if (Number.isSafeInteger(preferredWindowId) && preferredWindowId > 0) {
+    if (focused?.focused && focused.id === preferredWindowId) {
+      const [active] = await chrome.tabs.query({ active: true, windowId: preferredWindowId }).catch(() => []);
+      const actual = active && await chrome.tabs.get(active.id).catch(() => null);
+      if (actual?.windowId === preferredWindowId && actual.active) push(actual);
+    }
+    // 2. The most recently activated DataAgent tab in that window.
+    for (const id of recent.windows[String(preferredWindowId)] || []) push(byId.get(id));
+  }
+  // 3. Global MRU, then Chrome's lastAccessed timestamp after a full restart
+  // (storage.session is cleared by browser restart).
+  for (const id of recent.global) push(byId.get(id));
+  candidates.sort((a, b) => (Number(b.lastAccessed) || 0) - (Number(a.lastAccessed) || 0) ||
+    Number(b.active) - Number(a.active) || b.id - a.id);
+  for (const tab of candidates) push(tab);
+  // Prune closed/out-of-scope IDs without changing the MRU order of survivors.
+  const valid = new Set(candidates.map(tab => tab.id));
+  if (recent.global.some(id => !valid.has(id)) ||
+      Object.values(recent.windows).some(list => list.some(id => !valid.has(id)))) {
+    await mutateRecentDaTabs(state => {
+      state.global = state.global.filter(id => valid.has(id));
+      for (const key of Object.keys(state.windows)) {
+        state.windows[key] = state.windows[key].filter(id => valid.has(id));
+        if (!state.windows[key].length) delete state.windows[key];
+      }
+    });
+  }
+  return ordered[0] || null;
+}
 
 async function signal(tabId, message) {
   let timeout;
@@ -240,6 +364,18 @@ function updateFastWake(leader, state, hidden) {
     state.at + web.timing.sourceStale) : activityUntil;
   armFastWake();
 }
+// 采集页可能停在"30 分钟无操作"的暂停态；只要用户回到任意 DataAgent 标签
+// 或窗口，就要把它叫醒——否则它会一直以为自己被放着不管。
+async function wakeLeaderActivity(cid = "") {
+  // 先把「刚刚有人操作浏览器」写进共享时间戳：所有采集页都会看到并立即恢复，
+  // 即使 leader 换人/正在后台也不会漏。
+  await chrome.storage.local.set({ [web.keys.lastInput]: Date.now() }).catch(() => {});
+  const leader = await getLeader();
+  if (!leader) { refreshLeader(); return; }
+  if ((await getState()).pressureUntil > Date.now()) return;
+  await signal(leader.tabId, { kind: "tp.nudge", pageId: leader.pageId, activity: true, cid });
+}
+
 async function relayActivity(msg, sender) {
   const actual = await chrome.tabs.get(sender.tab.id).catch(() => null);
   if (!isReady(actual)) return { ok: false };
@@ -522,7 +658,7 @@ async function syncLocalAlerts(state) {
   for (const event of events) {
     const task = state.tasks[event.id];
     if (event.kind === "deadline") task.deadlineNotifiedAt = now;
-    else task.stuckAlertPhase = event.stamp;
+    else if (event.kind === "stuck") task.stuckAlertPhase = event.stamp;
     alerts[event.key] = event;
     changed = true;
   }
@@ -672,7 +808,9 @@ async function raiseWindow(tab) {
 
 async function focusTab(tab) {
   const current = await chrome.tabs.update(tab.id, { active: true });
-  return { tab: current, focused: await raiseWindow(current) };
+  const focused = await raiseWindow(current);
+  if (focused && isReady(current)) void rememberRecentDaTab(current).catch(info);
+  return { tab: current, focused };
 }
 
 function waitForLanding(tabId, id) {
@@ -707,23 +845,89 @@ function waitForLanding(tabId, id) {
   });
 }
 
-async function focusConversation(cid, agentId, revision) {
+async function focusConversation(cid, agentId, revision, keepTabId) {
   const newGuard = () => ({ cid, revision, token: crypto.randomUUID(), at: Date.now() });
+  let triedExisting = false;
   for (const candidate of await pages()) {
-    if (!matchesConversation(candidate, cid, agentId)) continue;
     const actual = await chrome.tabs.get(candidate.id).catch(() => null);
-    if (!isReady(actual) || !matchesConversation(actual, cid, agentId)) continue;
-    const previous = jumpTabs.get(actual.id), guard = newGuard();
-    await rememberJump(actual.id, guard);
-    const result = await focusTab(actual).catch(() => null);
-    const arrived = result?.focused ? await foregroundPage() : null;
-    if (arrived?.id === actual.id && matchesConversation(arrived, cid, agentId)) {
-      return { tabId: actual.id, guard, previous, agentId };
+    const currentMatch = matchesConversation(actual, cid, agentId);
+    const pendingMatch = actual?.pendingUrl &&
+      matchesConversation({ url: actual.pendingUrl }, cid, agentId);
+    if (!currentMatch && !pendingMatch) continue;
+    let target = isReady(actual) && currentMatch ? actual : await waitForLanding(actual.id, cid);
+    if (!target) {
+      const latest = await chrome.tabs.get(candidate.id).catch(() => null);
+      const stillLanding = latest &&
+        (matchesConversation(latest, cid, agentId) ||
+         latest.pendingUrl && matchesConversation({ url: latest.pendingUrl }, cid, agentId));
+      // An already-open target is authoritative even while it is loading;
+      // leave the notice retryable rather than opening a duplicate.
+      if (stillLanding) return null;
+      continue;
     }
-    await abandonJump(actual.id, guard, previous);
+    if (!isReady(target) || !matchesConversation(target, cid, agentId)) continue;
+    triedExisting = true;
+    const previous = jumpTabs.get(target.id), guard = newGuard();
+    // A deferred-read guard belongs to an earlier exact reply. Preserve it
+    // rather than replacing its version fence with a newer navigation.
+    if (previous?.deferredRead) {
+      const result = await focusTab(target).catch(() => null);
+      const arrived = result?.focused ? await foregroundPage() : null;
+      if (arrived?.id === target.id && matchesConversation(arrived, cid, agentId))
+        return { tabId: target.id, guard: previous, previous: null, agentId };
+      return null;
+    }
+    await rememberJump(target.id, guard);
+    const result = await focusTab(target).catch(() => null);
+    const arrived = result?.focused ? await foregroundPage() : null;
+    if (arrived?.id === target.id && matchesConversation(arrived, cid, agentId)) {
+      return { tabId: target.id, guard, previous, agentId };
+    }
+    await abandonJump(target.id, guard, previous);
   }
+  // A failed focus is not evidence that the conversation is unopened.
+  // Other existing copies were eligible above; keep the notice retryable.
+  if (triedExisting) return null;
+
   const url = web.conversationUrl(cid, agentId);
   if (!url) return null;
+
+  if (await getOpenMode() === "reuse") {
+    const candidate = await pickRecentDataAgentTab();
+    // Preserve the interrupted page and its draft, even when reuse is enabled.
+    if (candidate && candidate.id !== keepTabId) {
+      const actual = await chrome.tabs.get(candidate.id).catch(() => null);
+      if (reusableDataAgentTab(actual)) {
+        const previous = jumpTabs.get(actual.id), guard = newGuard();
+        // Persist the version fence before replacing the page. This also
+        // protects a reused collector while it is navigating and re-electing.
+        await rememberJump(actual.id, guard);
+        let updated = null;
+        try { updated = await chrome.tabs.update(actual.id, { url, active: true }); }
+        catch (error) { info(error); }
+        if (updated) {
+          const focused = await raiseWindow(updated).catch(() => false);
+          const landed = focused ? await waitForLanding(actual.id, cid) : null;
+          const arrived = landed ? await foregroundPage() : null;
+          if (arrived?.id === actual.id && matchesConversation(arrived, cid, agentId)) {
+            void rememberRecentDaTab(arrived).catch(info);
+            return { tabId: actual.id, guard, previous, agentId };
+          }
+          await abandonJump(actual.id, guard, previous);
+          // Chrome accepted the navigation. A redirect, timeout or lost
+          // focus must not trigger a second navigation in another tab.
+          return null;
+        } else {
+          await abandonJump(actual.id, guard, previous);
+          const latest = await chrome.tabs.get(actual.id).catch(() => null);
+          if (latest && (latest.url !== actual.url || latest.status === "loading" ||
+              latest.pendingUrl && latest.pendingUrl !== latest.url)) return null;
+        }
+      }
+    }
+  }
+
+  // Default mode, or no safe reusable DataAgent tab: preserve new-tab behavior.
   // Never activate a newly created tab before its guard is durable.
   const created = await chrome.tabs.create({ url, active: false });
   const guard = newGuard();
@@ -738,7 +942,7 @@ async function focusConversation(cid, agentId, revision) {
   return null;
 }
 
-async function openTask(id, revision, allowSavedId = false, intent = "row") {
+async function openTask(id, revision, allowSavedId = false, intent = "row", interruption = null) {
   if (!web.id(id) || typeof revision !== "string" || revision.split("/")[0] !== id) return { ok: false };
   const fromNotice = allowSavedId || intent === "notice";
   const jobKey = revision + (fromNotice ? "/notice" : "/row");
@@ -746,6 +950,8 @@ async function openTask(id, revision, allowSavedId = false, intent = "row") {
   if (jobs.has(jobKey)) return jobs.get(jobKey);
   opening.set(id, jobs);
 
+  // Capture before the navigation queue can change the active tab. Never accept a source ID from message data.
+  const sourceAtClick = interruption ? returns.capture(interruption.tabId).catch(() => null) : null;
   const job = navigationLane.then(async () => {
     await jumpReady;
     const state = await getState();
@@ -753,10 +959,11 @@ async function openTask(id, revision, allowSavedId = false, intent = "row") {
     if (state.authBlocked || rules.authError(state.error) ||
         task && !rules.taskAccessible(state, task) || !task && !allowSavedId) return { ok: false };
     const agentId = web.id(revision.split("/")[1]) || task?.agentId;
-    const landing = await focusConversation(id, agentId, revision);
+    const source = await sourceAtClick;
+    const landing = await focusConversation(id, agentId, revision, source?.id);
     if (!landing) return { ok: false };
     const { tabId, guard, previous } = landing;
-    return serialize(async () => {
+    const result = await serialize(async () => {
       const fresh = await getState();
       const current = fresh.tasks[id];
       // Landing happened outside the state lane. Revalidate immediately
@@ -802,6 +1009,9 @@ async function openTask(id, revision, allowSavedId = false, intent = "row") {
       // only its own notification. A genuine later visit can release it.
       return { ok: true, clearNotice: true };
     });
+    // A missing source or a session-storage failure cannot undo a confirmed reply.
+    if (result.ok && source) await returns.offer(source, tabId, id, agentId).catch(info);
+    return result;
   });
   jobs.set(jobKey, job);
   navigationLane = job.catch(() => {});
@@ -846,6 +1056,31 @@ async function dismissTask(id, version) {
   await saveState(state);
   await syncNotices(state);
   return { ok: true, dismissedAt: now };
+}
+
+// 一键清理：按界面上每条会话的当前版本移除整份列表。
+// 与逐行清理同一套 dismiss 语义（确认过的回复会同时标记已读，未确认的只移出展示），
+// 区别只是不再给运行中/待回复的会话设防——用户明确要清空眼前列表，新回复或新活动会重新出现。
+async function dismissTasks(items) {
+  if (!Array.isArray(items) || !items.length || items.length > 400) return { ok: false };
+  const state = await getState(), now = Date.now();
+  const ids = [];
+  for (const item of items) {
+    const id = item?.id, version = item?.version;
+    if (!web.id(id) || typeof version !== "string" || version.length > 4096) continue;
+    const task = state.tasks[id];
+    if (!task || rules.displayVersion(task) !== version || rules.isDismissed(task) ||
+        !rules.taskAccessible(state, task) || task.listedAt !== state.listAt ||
+        !rules.preferenceVisible(task, now)) continue;
+    const confirmed = freshTask(state, task, now) && rules.canAcknowledge(task);
+    state.tasks[id] = rules.dismiss(confirmed ? rules.acknowledge(task) : task, now);
+    ids.push(id);
+  }
+  if (!ids.length) return { ok: true, cleared: 0, ids, dismissedAt: now };
+  pruneOutbox(state);
+  await saveState(state);
+  await syncNotices(state);
+  return { ok: true, cleared: ids.length, ids, dismissedAt: now };
 }
 
 async function configureTask(msg) {
@@ -948,13 +1183,33 @@ async function closeWebToast(msg) {
   return { ok: true };
 }
 
+async function snoozeReply(msg) {
+  if (!web.id(msg.id) || typeof msg.revision !== "string") return { ok: false };
+  const state = await getState(), task = state.tasks[msg.id];
+  if (!task?.pending || rules.revision(task) !== msg.revision || rules.isDismissed(task) ||
+      rules.armedImportant(task) || rules.toastClosed(state, task.id, msg.revision) ||
+      !rules.taskAccessible(state, task) || !rules.canAcknowledge(task) ||
+      task.replyVerifiedRevision !== msg.revision || state.sourceUnavailable || state.error ||
+      task.listedAt !== state.listAt || task.failed) return { ok: false };
+  const until = Date.now() + 5 * 60_000;
+  task.snooze = { revision: msg.revision, until };
+  task.closedToastRevision = msg.revision;
+  // The ordinary notification may still be in the retry outbox. The delayed one has its own exact ID.
+  if (state.outbox) delete state.outbox[msg.revision];
+  await chrome.alarms.create(SNOOZE_ALARM + task.id, { when: until });
+  await saveState(state);
+  await chrome.notifications.clear(REPLY_NOTICE + msg.revision).catch(info);
+  return { ok: true, until };
+}
+
 function taskMenuAction(msg, sender) {
+  if (msg.kind === "tp.snooze") return serialize(() => snoozeReply(msg));
   if (msg.kind === "tp.toast.close") return serialize(() => closeWebToast(msg));
   if (msg.kind === "tp.close.preview") return serialize(() => previewClose(sender));
   if (msg.kind === "tp.close.execute") return serialize(() => executeClose(msg, sender));
   return serialize(() => configureTask(msg));
 }
-const taskMenuKinds = ["tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute", "tp.toast.close"];
+const taskMenuKinds = ["tp.snooze", "tp.important", "tp.deadline", "tp.close.preview", "tp.close.execute", "tp.toast.close"];
 
 async function userVisit(id, sender, visitAt) {
   await jumpReady;
@@ -990,12 +1245,14 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   else if (surfaces.candidate(sender)) {
     if (msg.kind === "tp.surface.attach") reply = surfaces.attach(sender, msg.token);
     else if (msg.kind === "tp.surface.toasts") reply = surfaces.toastData(sender, msg.token);
-    else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings", ...taskMenuKinds].includes(msg.kind)) {
+    else if (["tp.open", "tp.check", "tp.dismiss", "tp.settings", "tp.clear", ...taskMenuKinds].includes(msg.kind)) {
       reply = surfaces.validate(sender, msg.token).then(allowed => {
         if (!allowed) return { ok: false, surfaceInvalid: true };
-        if (msg.kind === "tp.open") return openTask(msg.id, msg.revision, false, msg.intent);
+        if (msg.kind === "tp.open") return openTask(msg.id, msg.revision, false, msg.intent,
+          msg.fromToast && allowed.mode === "frame" ? { tabId: allowed.tabId } : null);
         if (msg.kind === "tp.check") return serialize(() => markChecked(msg.id, msg.revision, msg.checked));
         if (msg.kind === "tp.dismiss") return serialize(() => dismissTask(msg.id, msg.version));
+        if (msg.kind === "tp.clear") return serialize(() => dismissTasks(msg.items));
         if (taskMenuKinds.includes(msg.kind)) return taskMenuAction(msg, sender);
         return chrome.runtime.openOptionsPage().then(() => ({ ok: true }));
       });
@@ -1016,9 +1273,13 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.kind === "tp.activity") reply = relayActivity(msg, sender);
   if (msg.kind === "tp.visibility") reply = collectorVisibility(msg, sender);
   if (msg.kind === "tp.settings") reply = chrome.runtime.openOptionsPage().then(() => ({ ok: true }));
-  if (msg.kind === "tp.open") reply = openTask(msg.id, msg.revision, false, msg.intent);
+  if (msg.kind === "tp.open") reply = openTask(msg.id, msg.revision, false, msg.intent,
+    msg.fromToast ? { tabId: sender.tab.id } : null);
+  if (msg.kind === "tp.return.peek") reply = returns.peek(sender);
+  if (msg.kind === "tp.return.use") reply = returns.use(sender, msg.ticket);
   if (msg.kind === "tp.check") reply = serialize(() => markChecked(msg.id, msg.revision, msg.checked));
   if (msg.kind === "tp.dismiss") reply = serialize(() => dismissTask(msg.id, msg.version));
+  if (msg.kind === "tp.clear") reply = serialize(() => dismissTasks(msg.items));
   if (taskMenuKinds.includes(msg.kind)) reply = (async () => {
     const actual = await chrome.tabs.get(sender.tab.id).catch(() => null);
     if (!isReady(actual) || sender.url && actual.url !== sender.url) return { ok: false };
@@ -1059,9 +1320,8 @@ chrome.notifications.onClicked.addListener(id => {
     void (async () => {
       const state = await getState(), event = state.taskAlerts?.[id.slice(LOCAL_NOTICE.length)];
       if (!event || !rules.localAlertAccessible(state, event)) return;
-      // Clock/stuck events are deliberate row visits, not read tickets
-      // for a future reply. An obsolete version is still fenced by openTask.
-      const result = await openTask(event.id, event.revision, false, "row");
+      // A snooze belongs to one exact reply. Deadline and stuck events remain row visits.
+      const result = await openTask(event.id, event.revision, false, event.kind === "snooze" ? "notice" : "row", {});
       if (result?.ok) await chrome.notifications.clear(id);
     })().catch(info);
     return;
@@ -1070,7 +1330,7 @@ chrome.notifications.onClicked.addListener(id => {
   const revision = id.slice(REPLY_NOTICE.length);
   // Start the navigation immediately, so opening protects this conversation
   // even if recording the delivery has to wait for the state lane.
-  const navigation = openTask(revision.split("/")[0], revision, true);
+  const navigation = openTask(revision.split("/")[0], revision, true, "notice", {});
   void recordDelivery(id).catch(info);
   void navigation.then(result => {
     if (rules.mayDismissNotice(result)) return chrome.notifications.clear(id);
@@ -1090,10 +1350,17 @@ function wake(install = false) {
 chrome.runtime.onInstalled.addListener(() => { wake(true); surfaces.install(); });
 chrome.runtime.onStartup.addListener(() => { wake(); surfaces.install(); });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === ALARM) wake();
+  if (alarm.name === ALARM) {
+    wake();
+    void returns.invalidate().catch(info);
+  }
+  if (alarm.name.startsWith(SNOOZE_ALARM)) {
+    void serialize(async () => syncNotices(await getState())).catch(info);
+  }
 });
 
 chrome.tabs.onUpdated.addListener((id, change) => {
+  if (change.url || change.discarded) void returns.invalidate(id, change.url).catch(info);
   if (change.groupId !== undefined || change.url || change.status === "complete") surfaces.scheduleGroups();
   if (!(change.url || change.discarded !== undefined || change.frozen !== undefined || change.status === "complete")) return;
   focusEpoch++;
@@ -1115,28 +1382,45 @@ chrome.tabs.onUpdated.addListener((id, change) => {
         currentGuard.cid !== cid && tab.status === "complete" && tab.url !== "about:blank" &&
         (!tab.pendingUrl || tab.pendingUrl === tab.url)) await forgetJump(id, true);
     if (isPage(tab)) {
+      if (isReady(tab) && tab.active) void rememberRecentDaTab(tab).catch(info);
       refreshLeader();
       if (change.url && tab.active) void relayActivity({ route: true }, { tab }).catch(() => {});
       if (tab.active && !jumpTabs.has(id) && !opening.has(cid) && (change.url || change.status === "complete")) {
         await serialize(() => markVisited(id, tab.windowId));
       }
-    } else if ((await getLeader())?.tabId === id) refreshLeader();
+    } else {
+      if (change.url) void forgetRecentDaTab(id).catch(info);
+      if ((await getLeader())?.tabId === id) refreshLeader();
+    }
   })().catch(info);
 });
 chrome.tabs.onRemoved.addListener(id => {
+  void returns.invalidate(id).catch(info);
   focusEpoch++;
+  void forgetRecentDaTab(id).catch(info);
   const guard = jumpTabs.get(id);
   if (!(guard?.deferredRead && guard.visited)) void forgetJump(id);
   void getLeader().then(leader => { if (leader?.tabId === id) refreshLeader(); }).catch(info);
 });
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   focusEpoch++;
+  // tabs.update(active: true) also emits this event. A notice-driven focus
+  // cannot serve as an independent user visit to a newer deferred reply.
+  const jumpActivation = opening.has(jumpTabs.get(tabId)?.cid);
   surfaces.activate(tabId);
+  void chrome.tabs.get(tabId).then(tab => rememberRecentDaTab(tab)).catch(info);
+  // 切回 DataAgent 标签 = 用户在用它
+  void (async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (isReady(tab)) await wakeLeaderActivity(web.conversationId(tab.url));
+  })().catch(info);
   void (async () => {
     await jumpReady;
     const activeGuard = jumpTabs.get(tabId);
-    if (activeGuard?.deferredRead) {
-      await rebindDeferredRead(tabId, activeGuard, await getState(), Date.now());
+    if (activeGuard?.deferredRead && !jumpActivation && !opening.has(activeGuard.cid)) {
+      const state = await getState();
+      if (jumpTabs.get(tabId) === activeGuard && !opening.has(activeGuard.cid))
+        await rebindDeferredRead(tabId, activeGuard, state, Date.now());
     }
     // A genuine switch away releases the previous tab's versioned protection.
     for (const id of [...jumpTabs.keys()]) {
@@ -1151,6 +1435,13 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 });
 chrome.windows.onFocusChanged.addListener(windowId => {
   focusEpoch++;
+  if (windowId >= 0) void (async () => {
+    await setRecentFocusedWindow(windowId);
+    const [active] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+    if (isReady(active)) await rememberRecentDaTab(active);
+    const tabs = await chrome.tabs.query({ windowId, url: web.match }).catch(() => []);
+    if (tabs.some(isReady)) await wakeLeaderActivity("");
+  })().catch(info);
   const duringJump = opening.size > 0;
   void (async () => {
     await jumpReady;
@@ -1201,4 +1492,5 @@ chrome.action.onClicked.addListener(tab => {
 });
 
 // Instantiate last: keep the original listener order for navigation and tests.
+const returns = globalThis.TaskPulseReturnWorker.create({ signal, foregroundPage, matchesConversation, focusTab });
 const surfaces = globalThis.TaskPulseSurfaceWorker.create({ web, rules, signal, getState });

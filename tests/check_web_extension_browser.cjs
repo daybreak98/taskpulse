@@ -187,7 +187,7 @@ async function trial() {
     const compact = page.locator(root + " .compact");
     const panel = page.locator(root + " .panel");
     const horizontal = panel.locator(".horizontal");
-    await compact.locator("[data-filter='running']").filter({ hasText: /^1$/ }).waitFor({ timeout: 16_000 });
+    await compact.locator("[data-filter='running']").locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 16_000 });
     // Assert the production shadow stylesheet, including every count and
     // selection combination, without changing live task state.
     const readPalette = counter => counter.locator(".number").evaluateAll(nodes => nodes.map(node => {
@@ -247,6 +247,44 @@ async function trial() {
     const opacityOf = counter => counter.evaluate(el => getComputedStyle(el).opacity);
     assert.equal(await opacityOf(compact), "1", "active counter must retain full opacity");
     const vertical = await compact.boundingBox();
+    async function checkStatusIcons(counter) {
+      const icons = await counter.locator(".number-symbol svg").evaluateAll(nodes => nodes.map(icon => {
+        const rect = icon.getBoundingClientRect();
+        const button = icon.closest("button");
+        const bounds = button.getBoundingClientRect();
+        const value = button.querySelector(".number-value").getBoundingClientRect();
+        return {
+          glyph: icon.textContent, path: icon.querySelector("path").getAttribute("d"),
+          fits: rect.width === 11 && rect.height === 11 && rect.x >= bounds.x && rect.right <= bounds.right &&
+            rect.y >= bounds.y && rect.bottom <= value.top && value.bottom <= bounds.bottom &&
+            Math.abs(rect.x + rect.width / 2 - bounds.x - bounds.width / 2) < 1
+        };
+      }));
+      assert.deepEqual(icons.map(icon => icon.glyph), ["↻", "💬", "⚠"]);
+      assert.equal(new Set(icons.map(icon => icon.path)).size, 3);
+      assert.ok(icons.every(icon => icon.fits), JSON.stringify(icons));
+      return icons.map(icon => icon.path);
+    }
+    async function checkNumberPill(counter, vertical = false) {
+      const pill = await counter.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return {
+          size: [box.width, box.height], radius: getComputedStyle(el).borderRadius,
+          icons: el.querySelectorAll(".number-symbol, svg").length,
+          cells: Array.from(el.querySelectorAll(".number"), button => {
+            const cell = button.getBoundingClientRect();
+            const num = button.querySelector(".number-value").getBoundingClientRect();
+            return [cell.width, cell.height, Math.abs(cell.x + cell.width / 2 - num.x - num.width / 2) < 1,
+              Math.abs(cell.y + cell.height / 2 - num.y - num.height / 2) < 1, getComputedStyle(button).fontSize];
+          })
+        };
+      });
+      assert.deepEqual(pill.size, vertical ? [28, 96] : [96, 28]);
+      assert.equal(pill.radius, "14px");
+      assert.equal(pill.icons, 0);
+      assert.deepEqual(pill.cells, Array(3).fill(vertical ? [28, 32, true, true, "16px"] : [32, 28, true, true, "16px"]));
+    }
+    await checkNumberPill(compact, true);
     assert.deepEqual(vertical, { x: 1372, y: 22, width: 28, height: 96 });
     const pillFont = await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize);
     assert.equal(pillFont, "16px");
@@ -290,10 +328,26 @@ async function trial() {
     assert.deepEqual(await horizontal.boundingBox(), { x: 1172, y: 26, width: vertical.height, height: vertical.width });
     assert.equal(await horizontal.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     assert.deepEqual(await readPalette(horizontal), await readPalette(compact));
+    await checkNumberPill(horizontal);
+    assert.equal(await compact.locator(".number-symbol").count(), 0);
     assert.equal(await panel.locator(".panel-title, .glass-bridge").count(), 0);
     assert.equal((await panel.boundingBox()).width, 240);
+    // Retain the original blue base, translucent glass and semantic palette.
+    const glass = await panel.evaluate(el => {
+      const style = getComputedStyle(el);
+      return {
+        base: style.backgroundColor, filter: style.backdropFilter,
+        accents: ["running", "attention", "stuck", "seen", "done"].map(key => style.getPropertyValue("--" + key).trim())
+      };
+    });
+    assert.deepEqual(glass.accents, ["#61b4df", "#e7b961", "#ee9385", "#90adbd", "#77bcac"]);
+    const [baseR, baseG, baseB, baseAlpha] = glass.base.match(/[\d.]+/g).map(Number);
+    assert.deepEqual([baseR, baseG, baseB], [29, 65, 86]);
+    assert.ok(baseAlpha > 0 && baseAlpha < 1, glass.base);
+    assert.match(glass.filter, /blur\(/);
+    const frameFilter = async frame => (await frame.frameElement()).evaluate(el => getComputedStyle(el).backdropFilter);
     assert.equal(await panel.locator("[data-mode='dataagent']").getAttribute("aria-pressed"), "true");
-    assert.equal(await panel.locator(".footer span").textContent(), "WEB");
+    assert.equal(await panel.locator(".footer > span:first-child").textContent(), "WEB");
     await page.mouse.move(600, 400);
     await panel.waitFor({ state: "hidden" });
     const initial = await compact.boundingBox();
@@ -306,6 +360,7 @@ async function trial() {
       await new Promise(r => setTimeout(r, 50));
     const top = await compact.boundingBox();
     assert.equal(top.width, vertical.height); assert.equal(top.height, vertical.width); assert.equal(top.y, 8);
+    await checkNumberPill(compact);
     assert.equal(await compact.locator(".number").first().evaluate(el => getComputedStyle(el).fontSize), pillFont);
     await compact.hover();
     await panel.waitFor({ state: "visible" });
@@ -378,6 +433,30 @@ async function trial() {
     assert.equal((await panel.locator(".row.running").boundingBox()).height, 28);
     assert.equal(await panel.locator(".row.running .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(97, 159, 190, 0.38)", "running row must retain a visible blue fill");
+    const runningRow = panel.locator(".row.running");
+    assert.match(await runningRow.locator(".task-time").textContent(), /^(?:\d{1,2}s|\d{1,2}m[0-5]\ds)$/);
+    async function checkElapsedFill(row, color) {
+      assert.equal(await row.locator(".phase-line").count(), 0);
+      const values = await row.locator(".row-plate").evaluate(plate => {
+        const old = plate.style.getPropertyValue("--progress");
+        const box = plate.getBoundingClientRect();
+        try {
+          return ["0%", "50%", "100%"].map(value => {
+            plate.style.setProperty("--progress", value);
+            const fill = getComputedStyle(plate, "::before");
+            return { height: parseFloat(fill.height), plateHeight: box.height,
+              fraction: parseFloat(fill.width) / box.width, gradient: fill.backgroundImage };
+          });
+        } finally { plate.style.setProperty("--progress", old); }
+      });
+      for (const [i, fill] of values.entries()) {
+        assert.equal(fill.height, fill.plateHeight);
+        assert.ok(Math.abs(fill.fraction - i / 2) < .01, JSON.stringify(fill));
+        assert.ok(fill.gradient.startsWith("linear-gradient(") && fill.gradient.includes(color), fill.gradient);
+      }
+    }
+    await checkElapsedFill(runningRow, "144, 209, 237");
+    assert.equal((await group.locator(".group-line").boundingBox()).height, 1);
     assert.equal((await first.textContent()).trim(), task.name);
     assert.equal((await currentLeader()).tabId, leader.tabId);
     assert.ok(listReads() >= 1);
@@ -398,12 +477,15 @@ async function trial() {
     }
     const firstRelease = fixture.releaseReply(900);
     const attention = horizontal.locator("[data-filter='attention']");
-    await attention.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await attention.locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.deepEqual((await readPalette(horizontal)).map(p => p.base),
       [palette.zero[0].base, palette.active[1].base, palette.zero[2].base]);
     console.log("Active reply end-to-end latency ms:", Date.now() - firstRelease);
     assert.equal(await panel.locator(".row.attention .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
       "rgba(200, 164, 96, 0.31)", "existing amber row tint must be preserved");
+    assert.match(await panel.locator(".row.attention .task-time").textContent(), /^(?:\d{1,2}s|\d{1,2}m[0-5]\ds)$/);
+    await checkElapsedFill(panel.locator(".row.attention"), "235, 202, 141");
+    console.log("Integrated elapsed fills, matched number pills and compact clocks passed");
     const toast = page.locator(root + " .toast").filter({ hasText: task.name });
     await toast.waitFor();
     assert.deepEqual(await toast.boundingBox(), { x: 1098, y: 14, width: 288, height: 64 });
@@ -438,11 +520,35 @@ async function trial() {
     await toast.waitFor();
     console.log("Native toast close is large, does not navigate or mark read, and allows the next reply");
 
+    const delayButton = toast.locator(".toast-later");
+    await delayButton.click();
+    await toast.waitFor({ state: "hidden" });
+    const delayed = await waitState(s => s?.tasks["11"]?.snooze?.until > Date.now() &&
+      s.tasks["11"].pending, "snooze holds the exact reply unread");
+    const secondsLeft = (delayed.tasks["11"].snooze.until - Date.now()) / 1000;
+    assert.ok(secondsLeft > 285 && secondsLeft <= 300);
+    assert.ok(await worker.evaluate(async () => !!(await chrome.alarms.get("tp-snooze:11"))));
+    assert.equal(await worker.evaluate(async () =>
+      (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), home);
+    const afterSnooze = fixture.releaseReply();
+    await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + afterSnooze &&
+      !s.tasks["11"].snooze && s.tasks["11"].pending, "new reply supersedes snooze");
+    await toast.waitFor();
+    console.log("Snooze preserves the interrupted page, schedules a five-minute alarm and lets the next reply through");
+
     await toast.click();
-    await attention.filter({ hasText: /^0$/ }).waitFor({ timeout: 8_000 });
+    await attention.locator(".number-value").filter({ hasText: /^0$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), existing);
     assert.equal(context.pages().length, 2);
+    const back = other.locator(root + " .return-pill");
+    await back.waitFor({ timeout: 5000 });
+    assert.match(await back.locator(".return-time").textContent(), /^(?:[1-9]|[12][0-9]|30)s$/);
+    assert.ok(await back.evaluate(node => {
+      const a = node.getBoundingClientRect(), b = node.getRootNode().querySelector(".panel").getBoundingClientRect();
+      return a.x >= 0 && a.right <= innerWidth && a.top >= 0 && a.bottom <= innerHeight &&
+        (a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+    }));
     console.log("Single collector, system notification and desktop-style toast jump passed");
 
     // Normal current-version toast navigation must not suppress automatic
@@ -461,7 +567,16 @@ async function trial() {
     assert.equal(await other.locator(root + " .toast").count(), 0);
     console.log("Current-version jump releases its guard; subsequent foreground reply is silently read, latency ms:", Date.now() - secondStamp);
 
-    await page.bringToFront();
+    async function verifyReturnTo(target) {
+      await back.click({ timeout: 5000 });
+      await target.waitForFunction(() => !document.hidden, null, { timeout: 5000 });
+      assert.equal(await worker.evaluate(async () =>
+        (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), target.url());
+      await back.waitFor({ state: "hidden", timeout: 5000 });
+      assert.equal(other.isClosed(), false);
+    }
+    await verifyReturnTo(page);
+    console.log("Native return reached the exact original tab, without closing the reply");
     await toast.waitFor({ state: "hidden" });
     await horizontal.locator(".number.zero").nth(2).waitFor();
     assert.equal(await opacityOf(horizontal), "0.75");
@@ -515,6 +630,64 @@ async function trial() {
     const openedOptions = context.waitForEvent("page", { timeout: 10_000 });
     await createdPanel.locator(".settings").click();
     const options = monitor(await openedOptions);
+    await options.locator("#open-mode").waitFor();
+    assert.equal(await options.locator("#open-mode").inputValue(), "newtab");
+    const symbolToggle = options.locator("#symbols-enabled");
+    assert.equal(await symbolToggle.isChecked(), false);
+    assert.equal(await options.locator("#symbol-editor").isVisible(), false);
+    await symbolToggle.check();
+    await options.locator("#chip-running svg").waitFor();
+    const statusPaths = await options.locator(".chip svg path").evaluateAll(paths => paths.map(p => p.getAttribute("d")));
+    assert.equal(new Set(statusPaths).size, 3);
+    assert.deepEqual(await Promise.all(["#symbol-running", "#symbol-attention", "#symbol-stuck"]
+      .map(selector => options.locator(selector).inputValue())), ["↻", "💬", "⚠"]);
+    assert.equal(await options.locator("#symbol-running").getAttribute("maxlength"), null);
+    assert.deepEqual(await options.locator(".chip").evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor)),
+      ["rgb(79, 159, 206)", "rgb(194, 151, 70)", "rgb(201, 107, 96)"]);
+    await options.locator("#symbol-running").fill("😀😀😀");
+    await options.locator("#symbol-attention").focus(); // blur commits the normalized grapheme limit to the input
+    async function waitStoredSymbol(expected) {
+      for (let i=0;i<40;i++) {
+        const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-symbols"))["tp-web-symbols"]?.running);
+        if(value===expected) return;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-symbols"))["tp-web-symbols"]?.running),expected);
+    }
+    await waitStoredSymbol("😀😀");
+    assert.equal(await options.locator("#symbol-running").inputValue(),"😀😀");
+    assert.equal(await options.locator("#chip-running").textContent(), "😀😀");
+    assert.equal(await options.locator("#chip-running svg").count(), 0);
+    const liveCounter = other.locator(root + " .panel .horizontal");
+    await other.bringToFront();
+    await liveCounter.locator(".number-symbol").filter({ hasText: "😀😀" }).waitFor();
+    await options.bringToFront();
+    await options.locator("#symbols-reset").click();
+    await waitStoredSymbol("↻");
+    assert.deepEqual(await options.locator(".chip svg path").evaluateAll(paths =>
+      paths.map(path => path.getAttribute("d"))), statusPaths);
+    await other.bringToFront();
+    await liveCounter.locator("[data-filter='running'] svg").waitFor();
+    assert.deepEqual(await checkStatusIcons(liveCounter), statusPaths);
+    await options.bringToFront();
+    await symbolToggle.uncheck();
+    await other.bringToFront();
+    await liveCounter.locator(".number-symbol").first().waitFor({ state: "detached" });
+    await checkNumberPill(liveCounter);
+    await options.bringToFront();
+    console.log("Optional status icons, custom text, reset and return to counts sync across tabs");
+    async function waitOpenMode(expected) {
+      for (let i=0;i<40;i++) {
+        const value=await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]);
+        if(value===expected) return;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get("tp-web-open-mode"))["tp-web-open-mode"]),expected);
+    }
+    await options.locator("#open-mode").selectOption("reuse");
+    await waitOpenMode("reuse");
+    await options.locator("#open-mode").selectOption("newtab");
+    await waitOpenMode("newtab");
     await options.locator("#global").click();
     await options.locator("#global").filter({ hasText: "关闭全网页显示" }).waitFor();
     const external = monitor(await context.newPage());
@@ -579,6 +752,8 @@ async function trial() {
     assert.equal(await frame2.evaluate(() => getComputedStyle(document.documentElement).colorScheme), "light");
     const capsule2 = frame2.locator(root + " .compact");
     const panel2 = frame2.locator(root + " .panel");
+    assert.equal(await frameFilter(frame2), glass.filter, "blur the page behind the isolated panel");
+    assert.equal(await panel2.evaluate(el => getComputedStyle(el).backdropFilter), "none", "avoid double filtering");
     const headerCapsule = panel2.locator(".horizontal");
     await capsule2.waitFor({ state: "hidden" });
     assert.equal((await headerCapsule.boundingBox()).height, 28);
@@ -602,9 +777,15 @@ async function trial() {
     }
     assert.equal(dockPosition?.edge, "top", JSON.stringify(dockPosition));
     assert.equal((await panel2.boundingBox()).y, 8);
-    // Collapse at the new dock and verify the standalone rotated pill.
-    await panel2.locator(".close").click();
+    // Escape collapses even a pinned panel. The close button hides both surfaces.
+    await external2.mouse.move(300, 400);
+    await panel2.locator(".pin").press("Escape");
+    await panel2.waitFor({ state: "hidden" });
     await capsule2.waitFor({ state: "visible" });
+    // The outer iframe applies the new hit area asynchronously after the
+    // inner capsule has changed size. Enter only once they agree.
+    await frame2.waitForFunction(() => innerWidth === 96 && innerHeight === 28);
+    assert.equal(await frameFilter(frame2), "none", "compact counter should not blur the page");
     const docked = await capsule2.boundingBox();
     assert.equal(docked.width, vertical.height); assert.equal(docked.height, vertical.width); assert.equal(docked.y, 8);
     await capsule2.hover();
@@ -623,7 +804,7 @@ async function trial() {
     await external2.bringToFront();
     const resumedFrame = await waitFrame(external2, "panel");
     const resumedCounter = resumedFrame.locator(root + " .panel .horizontal");
-    await resumedCounter.locator("[data-filter='running']").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await resumedCounter.locator("[data-filter='running']").locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await opacityOf(resumedCounter), "1", "new work restores full opacity");
     // Exercise the actual right-click menu in the isolated ordinary-page panel.
     const reminderPanel = resumedFrame.locator(root + " .panel");
@@ -637,6 +818,7 @@ async function trial() {
     await reminderRow.click({ button: "right" });
     await reminderPanel.locator("[data-action='deadline-10']").click();
     await waitState(s => s?.tasks["11"]?.deadlineAt > Date.now(), "deadline configured in actual menu");
+    await reminderRow.locator(".task-time").filter({ hasText: /^剩 (?:10m00s|9m[0-5]\ds)$/ }).waitFor({ timeout: 5_000 });
     const thirdStamp = fixture.releaseReply(1_400);
     const thirdAt = Date.now();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + thirdStamp &&
@@ -658,6 +840,9 @@ async function trial() {
     const persistentFrame = await waitFrame(external, "toast");
     await persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name }).waitFor({ timeout: 8_000 });
     const persistentToast = persistentFrame.locator(root + " .toast.important").filter({ hasText: task.name });
+    assert.equal(await frameFilter(persistentFrame), glass.filter, "toast should blur the underlying page");
+    assert.equal(await persistentToast.evaluate(el => getComputedStyle(el).backdropFilter), "none");
+    console.log("Blue glass, status colors and isolated frame filters passed");
     const persistentClose = persistentToast.locator(".toast-close");
     const hit = await persistentClose.boundingBox();
     assert.ok(hit.width >= 40 && hit.height >= 40);
@@ -692,6 +877,10 @@ async function trial() {
     assert.equal(await worker.evaluate(async () =>
       (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url), existing);
 
+    await verifyReturnTo(external2);
+    assert.equal(await external2.locator("#underlying").textContent(), "clicked");
+    console.log("Cross-site toast return preserved the original work document and its unsaved changes");
+
     // Real extension UI: keep a verified unread through a list outage,
     // revalidation, and a subsequent queue outage. Nudge the existing
     // collector using its real activity protocol to avoid a cold 60s wait.
@@ -722,7 +911,7 @@ async function trial() {
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + continuityStamp &&
       s.tasks["11"].pending && s.tasks["11"].status === "attention", "continuity unread reply");
-    await yellow.filter({ hasText: /^1$/ }).waitFor();
+    await yellow.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await yellow.click();
     await continuityPanel.locator("[data-cid='11']").waitFor({ state: "visible" });
     fixture.setListFault(true);
@@ -735,7 +924,7 @@ async function trial() {
       s?.tasks["11"]?.pending && s.tasks["11"].queueError,
       "list recovered while the conversation queue remains unavailable");
     assert.equal(partialRecovery.tasks["11"].replyKey, "message.m" + continuityStamp);
-    await yellow.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await yellow.locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await continuityGroup.locator(".group-open").textContent(), "1");
     console.log("Partial list recovery keeps the previously verified yellow reply visible");
     fixture.setQueueFault(false);
@@ -747,7 +936,7 @@ async function trial() {
     const uncertainUnread = await waitState(s => s?.tasks["11"]?.queueError &&
       s.tasks["11"].pending, "second outage for same unread");
     assert.equal(uncertainUnread.tasks["11"].replyKey, "message.m" + continuityStamp);
-    await yellow.filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
+    await yellow.locator(".number-value").filter({ hasText: /^1$/ }).waitFor({ timeout: 8_000 });
     assert.equal(await continuityGroup.locator(".group-open").textContent(), "1");
     assert.equal(await continuityGroup.getAttribute("aria-expanded"), "true");
     assert.equal(await continuityPanel.locator(".task-open").count(), 1);
@@ -766,7 +955,7 @@ async function trial() {
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + redStamp &&
       s.tasks["11"].pending && s.tasks["11"].status === "stuck" && !s.tasks["11"].runAt,
       "completed failed reply");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await red.click();
     await continuityPanel.locator(".row.stuck [data-cid='11']").waitFor();
     assert.equal(await continuityPanel.locator(".row.stuck .row-plate").evaluate(el => getComputedStyle(el).backgroundColor),
@@ -774,7 +963,7 @@ async function trial() {
     fixture.setQueueFault(true);
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.queueError && s.tasks["11"].pending, "red row temporary queue fault");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await continuityPanel.locator(".row.stuck [data-cid='11']").click();
     await waitState(s => s?.tasks["11"]?.pending, "red reply remains pending until recovery");
     // Wait for the actual landing and its durable deferred guard before
@@ -835,7 +1024,7 @@ async function trial() {
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.replyKey === "message.m" + deniedStamp &&
       s.tasks["11"].pending && s.tasks["11"].status === "stuck", "reply before per-conversation denial");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     fixture.setListRegression(true);
     fixture.setQueueDenied(true);
     await nudgePrimary();
@@ -849,14 +1038,14 @@ async function trial() {
     await nudgePrimary();
     await waitState(s => s?.tasks["11"]?.pending && !s.tasks["11"].accessDeniedAt &&
       !s.tasks["11"].listUncertain, "per-conversation access restored with fresh queue evidence");
-    await red.filter({ hasText: /^1$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^1$/ }).waitFor();
     await continuityPanel.locator(".row.stuck [data-cid='11']").click();
     await waitState(s => s?.tasks["11"]?.pending === false, "red reply acknowledged after access recovery");
 
     await created.bringToFront();
     // User-intent parity: automatic zero-match groups remain collapsed;
     // explicit expansion reveals all rows, dimming only nonmatches.
-    await red.filter({ hasText: /^0$/ }).waitFor();
+    await red.locator(".number-value").filter({ hasText: /^0$/ }).waitFor();
     if (await continuityGroup.getAttribute("aria-expanded") === "true") await continuityGroup.click();
     assert.equal(await continuityPanel.locator(".task-open").count(), 0);
     await continuityGroup.click();
@@ -960,7 +1149,9 @@ async function trial() {
     const boundedPanel = frameAfter.locator(root + " .panel");
     await boundedPanel.waitFor({ state: "visible" });
     await assertFitsContentViewport(recovering, boundedPanel);
-    await boundedPanel.locator(".close").click();
+    await boundedPanel.locator(".pin").press("Escape");
+    await boundedPanel.waitFor({ state: "hidden" });
+    await frameAfter.waitForFunction(() => innerWidth === 28 && innerHeight === 96);
     const boundedCompact = frameAfter.locator(root + " .compact");
     await boundedCompact.waitFor({ state: "visible" });
     const bounds = await assertFitsContentViewport(recovering, boundedCompact);
@@ -1014,6 +1205,48 @@ async function trial() {
     await asyncRecovering.close();
     await worker.evaluate(value => chrome.scripting.registerContentScripts(value), registrations);
     console.log("New-tab completion, bounded failed-register/frame recovery, detached-host repair and isolated scrollbar geometry passed");
+    await external2.bringToFront();
+    const closingFrame = await waitFrame(external2, "panel");
+    const closingPanel = closingFrame.locator(root + " .panel");
+    await closingPanel.waitFor({ state: "visible" });
+    const previousBox = await closingPanel.boundingBox();
+    await closingPanel.locator(".close").click();
+    await external2.locator("#taskpulse-global-host").waitFor({ state: "detached", timeout: 4000 });
+    const readHidden = () => worker.evaluate(async () => (await chrome.storage.local.get("tp-web-hidden"))["tp-web-hidden"]);
+    assert.equal(await readHidden(), true);
+    assert.equal(await external2.evaluate(({ x, y }) =>
+      document.elementFromPoint(x + 20, y + 15)?.id === "taskpulse-global-host", previousBox), false);
+    await external2.reload();
+    await external2.bringToFront();
+    const hostMessage = kind => worker.evaluate(async kind => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      return chrome.tabs.sendMessage(tab.id, { kind }, { frameId: 0 }).catch(() => null);
+    }, kind);
+    let hiddenProbe;
+    for (let i = 0; i < 50; i++) {
+      hiddenProbe = await hostMessage("tp.surface-probe");
+      if (hiddenProbe?.hidden) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(hiddenProbe, { ok: false, installed: true, hidden: true });
+    assert.equal(await readHidden(), true);
+    assert.equal(await external2.locator("#taskpulse-global-host").count(), 0);
+    // Exercise the toolbar's real content-script message in headless Chrome.
+    assert.equal((await hostMessage("tp.surface-open"))?.ok, true);
+    const reopenedFrame = await waitFrame(external2, "panel");
+    await reopenedFrame.locator(root + " .panel").waitFor({ state: "visible" });
+    assert.equal(await readHidden(), false);
+    await reopenedFrame.locator(root + " .close").click();
+    await external2.locator("#taskpulse-global-host").waitFor({ state: "detached" });
+    assert.equal(await readHidden(), true);
+    await options.bringToFront();
+    await options.locator("#show").click();
+    await options.locator("#status").filter({ hasText: "已恢复显示" }).waitFor();
+    assert.equal(await readHidden(), false);
+    await external2.bringToFront();
+    const restoredFrame = await waitFrame(external2, "panel");
+    await restoredFrame.locator(root + " .compact").waitFor({ state: "visible" });
+    console.log("Global close releases page input, survives reload and restores via toolbar message and Settings");
     await options.bringToFront();
     await options.locator("#global").click();
     await options.locator("#global").filter({ hasText: "启用全网页显示" }).waitFor();
@@ -1108,7 +1341,144 @@ async function trialCleanup() {
   }
 }
 
-trial().then(trialCleanup).catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+
+
+// A single isolated headless profile verifies that the active collector tab can
+// be reused, reloaded and re-elected without opening a second DataAgent page.
+async function trialReuse() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "taskpulse-reuse-"));
+  const fixture = await startFixture();
+  const app = fixture.origin + "/ai/data-agent";
+  let context;
+  try {
+    const extension = await installFixtureCopy(dir, fixture.origin);
+    context = await chromium.launchPersistentContext(path.join(dir, "profile"), {
+      channel: "chromium", headless: true, viewport: { width: 1400, height: 880 },
+      ignoreDefaultArgs: ["--disable-extensions"],
+      args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension, "--no-proxy-server"]
+    });
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker", { timeout: 10_000 });
+    const page = context.pages()[0];
+    await page.goto(app + "?demo=single-tab");
+    const readState = () => worker.evaluate(async () => (await chrome.storage.local.get("tp-web-state-v1"))["tp-web-state-v1"]);
+    const readLeader = () => worker.evaluate(async () => (await chrome.storage.session.get("tp-web-leader-v1"))["tp-web-leader-v1"]);
+    async function waitState(predicate, label) {
+      let state;
+      for (let i=0;i<100;i++) {
+        state=await readState();
+        if (predicate(state)) return state;
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      assert.fail(label+": "+JSON.stringify(state));
+    }
+    await waitState(s => s?.tasks["12"]?.messageObservedAt && s?.tasks["13"]?.messageObservedAt,
+      "initial conversations observed");
+    const originalLeader = await readLeader();
+    assert.ok(originalLeader?.tabId);
+    await worker.evaluate(() => chrome.storage.local.set({ "tp-web-open-mode": "reuse" }));
+    const root = "#taskpulse-web-capsule";
+    const compact = page.locator(root + " .compact");
+    await compact.hover();
+    const panel = page.locator(root + " .panel");
+    await panel.waitFor({state:"visible"});
+    const group = panel.locator(".group-head").filter({hasText:"数据质量"});
+    if (await group.getAttribute("aria-expanded")==="false") await group.click();
+    const before = context.pages().filter(p => p.url().includes("/ai/data-agent")).length;
+    await panel.locator("[data-cid='12']").click();
+    await page.waitForURL(/conversationId=12/, {timeout:15_000});
+    assert.equal(context.pages().filter(p => p.url().includes("/ai/data-agent")).length,before,
+      "reuse mode must keep the DataAgent tab count stable");
+    async function verifyCollector(previous, cid) {
+      let elected;
+      const ownsNewLease = () => elected?.tabId === previous.tabId && !!elected.pageId &&
+        elected.pageId !== previous.pageId && !!elected.lease && elected.lease !== previous.lease;
+      const collected = () => fixture.requests.some(r => r.path.endsWith("/list") &&
+        r.from && new URL(r.from).searchParams.get("conversationId") === cid);
+      for (let i = 0; i < 100; i++) {
+        elected = await readLeader();
+        if (ownsNewLease() && collected()) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.ok(ownsNewLease(), "missing new collector lease for " + cid);
+      assert.ok(collected(), "missing list request from new document " + cid);
+      await waitState(s => s && !s.sourceUnavailable && s.listAt >= elected.since, "fresh list after reuse");
+      return elected;
+    }
+    const elected = await verifyCollector(originalLeader, "12");
+
+    // Reuse the same tab again for another unopened conversation.
+    await compact.hover();
+    await panel.waitFor({state:"visible"});
+    if (await group.getAttribute("aria-expanded")==="false") await group.click();
+    await panel.locator("[data-cid='13']").click();
+    await page.waitForURL(/conversationId=13/,{timeout:15_000});
+    await verifyCollector(elected, "13");
+    assert.equal(context.pages().filter(p=>p.url().includes("/ai/data-agent")).length,before);
+    console.log("Reuse mode navigated the sole collector tab twice and recovered its leader lease");
+
+    // An already-open target remains higher priority than the MRU reusable tab.
+    const target = await context.newPage();
+    await target.goto(app+"?agentId=515&conversationId=12&openHistory=true");
+    await page.bringToFront();
+    await compact.hover();
+    await panel.waitFor({state:"visible"});
+    if (await group.getAttribute("aria-expanded")==="false") await group.click();
+    await panel.locator("[data-cid='12']").click();
+    await target.waitForLoadState("domcontentloaded");
+    for(let i=0;i<50;i++){
+      const active=await worker.evaluate(async()=> (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.url);
+      if(active?.includes("conversationId=12")) break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.match(await worker.evaluate(async()=> (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.url),/conversationId=12/);
+    assert.match(page.url(),/conversationId=13/,"reuse candidate was navigated instead of focusing the existing target");
+    console.log("Existing target tab takes priority over reuse mode");
+
+    // Both 12 and 13 have tabs. The running conversation 11 has none.
+    const originalTabs = context.pages().map(p => p.url()).sort();
+    const targetPanel = target.locator(root + " .panel");
+    await target.locator(root + " .compact").hover();
+    await targetPanel.locator(".pin").click();
+    await targetPanel.locator("[data-mode='tab']").click();
+    await targetPanel.locator(".horizontal [data-filter='running']").click();
+    const brush = targetPanel.locator(".brush");
+    await targetPanel.getByRole("button", { name: "清理 TAB 视图全部 2 条会话（含筛选外，保留标签页）" }).waitFor();
+    assert.equal(await targetPanel.locator(".task-open").count(), 0);
+    assert.equal(await targetPanel.locator("[data-filter='running'] .number-value").textContent(), "1");
+    await brush.click();
+    await waitState(s => s.tasks["12"].dismissedVersion && s.tasks["13"].dismissedVersion &&
+      !s.tasks["11"].dismissedVersion, "TAB brush should retain unopened running task");
+    await targetPanel.locator(".note").filter({ hasText: "已清理 2 条会话" }).waitFor();
+    assert.equal(await brush.isDisabled(), true);
+    await targetPanel.locator("[data-mode='dataagent']").click();
+    await targetPanel.locator("[data-cid='11']").waitFor();
+    const running = (await readState()).tasks["11"];
+    await brush.click();
+    const cleared = await waitState(s => s.tasks["11"].dismissedVersion, "DA brush should clear 11");
+    assert.equal(cleared.tasks["11"].acked, running.acked);
+    assert.equal(cleared.tasks["11"].readRevision, running.readRevision);
+    assert.deepEqual(context.pages().map(p => p.url()).sort(), originalTabs);
+    const stamp = fixture.releaseReply();
+    await waitState(s => s.tasks["11"].pending && s.tasks["11"].replyKey === "message.m" + stamp,
+      "new reply after brush");
+    await targetPanel.locator(".horizontal [data-filter='attention']").click();
+    await targetPanel.locator(".row.attention [data-cid='11']").waitFor();
+    console.log("TAB and DA brush scopes, unfiltered counts, surviving tabs and return on new reply passed");
+  } finally {
+    await context?.close();
+    await new Promise(resolve=>fixture.server.close(resolve));
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+}
+
+// Each scenario owns a disposable profile. Preserve failures while collecting
+// results from the other profiles, including the longer continuity checks.
+(async () => {
+  for (const scenario of [trialReuse, trialCleanup, trial]) {
+    try { await scenario(); }
+    catch (error) {
+      console.error(scenario.name, error);
+      process.exitCode = 1;
+    }
+  }
+})();

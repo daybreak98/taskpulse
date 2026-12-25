@@ -178,6 +178,7 @@ test("路径验证和扩展权限限制在 DataAgent", () => {
 });
 
 function worker(seed = {}) {
+  let focusedWindowId = Number.isSafeInteger(seed.focusedWindowId) ? seed.focusedWindowId : 1;
   const event = () => {
     const listeners = [];
     return {
@@ -208,23 +209,42 @@ function worker(seed = {}) {
       clear: async key => notices.delete(key), getAll: async () => Object.fromEntries(notices)
     },
     windows: {
-      getLastFocused: async () => ({ id: 1, focused: true }),
-      update: async () => ({ focused: true })
+      getLastFocused: async () => ({ id: focusedWindowId, focused: true }),
+      update: async windowId => { focusedWindowId = windowId; return { id: windowId, focused: true }; }
     },
     tabs: {
       onUpdated: event(), onRemoved: event(), onActivated: event(),
       sendMessage: async () => null,
-      query: async query => query.active ? tabs.filter(tab => tab.active) : tabs,
+      query: async query => {
+        let result = [...tabs];
+        if (query.windowId !== undefined) result = result.filter(tab => tab.windowId === query.windowId);
+        if (query.active !== undefined) result = result.filter(tab => tab.active === query.active);
+        if (query.url) {
+          const pattern = Array.isArray(query.url) ? query.url[0] : query.url;
+          result = result.filter(tab => typeof tab.url === "string" &&
+            (pattern.endsWith("*") ? tab.url.startsWith(pattern.slice(0, -1)) : tab.url === pattern));
+        }
+        return result;
+      },
       get: async tabId => structuredClone(tabs.find(tab => tab.id === tabId)),
-      create: async ({ url, active = true }) => {
-        if (active) for (const tab of tabs) tab.active = false;
-        const created = { id: tabs.length + 100, windowId: 1, url, status: "complete", active };
+      create: async ({ url, active = true, windowId = focusedWindowId }) => {
+        if (active) for (const tab of tabs) if (tab.windowId === windowId) tab.active = false;
+        const created = { id: Math.max(100, ...tabs.map(tab => tab.id + 1)), windowId, url,
+          status: "complete", active, lastAccessed: stamp };
         tabs.push(created);
         return created;
       },
-      update: async tabId => {
-        for (const tab of tabs) tab.active = tab.id === tabId;
-        return structuredClone(tabs.find(tab => tab.id === tabId));
+      update: async (tabId, properties = { active: true }) => {
+        const tab = tabs.find(item => item.id === tabId);
+        if (!tab) throw new Error("No tab with id " + tabId);
+        if (properties.url) { tab.url = properties.url; tab.status = "complete"; delete tab.pendingUrl; }
+        if (properties.active === true) {
+          for (const other of tabs) if (other.windowId === tab.windowId) other.active = false;
+          tab.active = true;
+        }
+        if (properties.pinned !== undefined) tab.pinned = properties.pinned;
+        tab.lastAccessed = stamp;
+        return structuredClone(tab);
       }
     },
     alarms: { onAlarm: event(), get: async () => ({}), create: async () => {}, clear: async () => {} }
@@ -248,7 +268,18 @@ function worker(seed = {}) {
     stamp = payload.at;
     return send({ kind: "tp.webstate", pageId: "page", lease, payload });
   }
-  return { tabs, sender, send, deliver, notices, local, session, chrome, setClock: value => { stamp = value; } };
+  async function activate(tabId) {
+    const tab = tabs.find(item => item.id === tabId);
+    if (!tab) throw new Error("missing tab " + tabId);
+    for (const other of tabs) if (other.windowId === tab.windowId) other.active = false;
+    tab.active = true;
+    for (const listener of chrome.tabs.onActivated.listeners) listener({ tabId, windowId: tab.windowId });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  return { tabs, sender, send, deliver, notices, local, session, chrome,
+    setClock: value => { stamp = value; },
+    setFocusedWindow: value => { focusedWindowId = value; },
+    activate };
 }
 
 test("worker rejects the old page lease and reuses a correctly verified conversation", async () => {
@@ -672,9 +703,9 @@ test("different revisions never reuse a successful navigation result; failed sec
   };
   const update = app.chrome.tabs.update;
   let focusAttempts = 0;
-  app.chrome.tabs.update = async tabId => {
+  app.chrome.tabs.update = async (tabId, properties) => {
     // The hardened path creates an inactive tab and must focus it once.
-    if (!app.tabs.find(tab => tab.id === tabId)?.active && ++focusAttempts === 1) return update(tabId);
+    if (++focusAttempts === 1 && !app.tabs.find(tab => tab.id === tabId)?.active) return update(tabId, properties);
     throw new Error("second focus failed");
   };
   const first = app.send({ kind: "tp.open", id, revision: a.slice("tp-reply:".length) });
@@ -682,8 +713,9 @@ test("different revisions never reuse a successful navigation result; failed sec
   app.chrome.notifications.onClicked.listeners[0](b);
   release();
   assert.equal((await first).ok, true);
-  await until(() => attempts === 2, "second navigation was incorrectly coalesced");
+  await until(() => focusAttempts === 2, "second navigation was incorrectly coalesced");
   await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(attempts, 1, "a failed focus must not duplicate the existing target");
   assert.equal(app.notices.has(b), true);
   assert.equal(app.local.data[web.keys.state].tasks[id].pending, true);
 });
@@ -773,12 +805,12 @@ test("an activation event during an in-flight focus cannot discard the new guard
   const a = [...app.notices.keys()][0];
   await app.deliver(report(now + 15_000, row(updateB), { message: message(updateB, now + 15_000, "focus-new") }));
   const b = [...app.notices.keys()].find(key => key !== a);
-  const target = { id: 9, windowId: 1, url: web.conversationUrl(id, agent), status: "complete", active: false };
+  const target = { id: 9, windowId: 2, url: web.conversationUrl(id, agent), status: "complete", active: false };
   app.tabs.push(target);
   let release, waiting = false;
   const gate = new Promise(resolve => { release = resolve; });
   const update = app.chrome.tabs.update;
-  app.chrome.tabs.update = async tabId => { waiting = true; await gate; return update(tabId); };
+  app.chrome.tabs.update = async (tabId, properties) => { waiting = true; await gate; return update(tabId, properties); };
   const opening = app.send({ kind: "tp.open", id, revision: a.slice("tp-reply:".length) });
   await until(() => waiting);
   app.chrome.tabs.onActivated.listeners[0]({ tabId: 7, windowId: 1 });
@@ -1055,9 +1087,9 @@ test("P1 new tab is not activated before its version guard is persisted", async 
     createdInactive = args.active === false;
     return create(args);
   };
-  app.chrome.tabs.update = async tabId => {
+  app.chrome.tabs.update = async (tabId, properties) => {
     protectedBeforeFocus = !!app.session.data["tp-web-jump-tabs-v1"]?.[tabId];
-    return update(tabId);
+    return update(tabId, properties);
   };
   assert.equal((await app.send({ kind: "tp.open", id, revision: oldRevision })).ok, true);
   assert.equal(createdInactive, true);
@@ -2410,8 +2442,13 @@ async function lowLoadCollector({ rows, stamp = now, opened = [], initialState,
   let durable = structuredClone(initialState || rules.blank()), interval;
   const requests = [], reports = [], replies = [], pauses = [], listeners = [];
   const success = data => ({ ok: true, json: async () => ({ success: true, data }) });
+  const localWrites = {};
   const chrome = {
-    storage: { local: { get: async key => ({ [key]: key === web.keys.opened ? opened : durable }) } },
+    storage: { local: {
+      get: async key => ({ [key]: key === web.keys.opened ? opened :
+        key === web.keys.state ? durable : localWrites[key] }),
+      set: async values => { Object.assign(localWrites, structuredClone(values)); }
+    } },
     runtime: { id: "low-load-fixture", onMessage: { addListener: fn => listeners.push(fn) },
       sendMessage: async packet => {
         if (packet.kind === "tp.pressure") {
@@ -2919,4 +2956,584 @@ test("toast close hides only the exact deadline event and leaves its next remind
   assert.notEqual(next.eventKey,event.eventKey);
   assert.equal(rules.toastClosed(app.local.data[web.keys.state],id,next.eventKey,next.key),false);
   assert.equal((await app.send({kind:"tp.toast.close",id,key:event.eventKey,alertKey:event.key})).ok,false);
+});
+
+
+test("numeric counters default to no icons and optional symbols sanitize grapheme clusters", () => {
+  assert.deepEqual(ui.symbolDefaults, { running: "↻", attention: "💬", stuck: "⚠" });
+  assert.deepEqual(ui.symbols(undefined), { enabled: false, running: "↻", attention: "💬", stuck: "⚠" });
+  assert.equal(ui.symbols({ enabled: false }).enabled, false);
+  assert.equal(ui.symbols({ enabled: "false" }).enabled, false);
+  assert.equal(ui.symbols({ running: "" }).running, "");
+  assert.equal(ui.symbols({ running: "😀😀😀" }).running, "😀😀");
+  assert.equal(ui.symbols({ running: "👨‍👩‍👧‍👦A" }).running, "👨‍👩‍👧‍👦A");
+  assert.equal(ui.symbols({ running: "\u0000 A\n" }).running, "A");
+  assert.equal(ui.openMode(undefined), "newtab");
+  assert.equal(ui.openMode("reuse"), "reuse");
+  assert.equal(ui.openMode("invalid"), "newtab");
+});
+
+test("only untouched legacy icon sets follow the new defaults", () => {
+  const legacy = { enabled: false, running: "▶", attention: "Ⅱ", stuck: "■" };
+  assert.deepEqual(ui.savedSymbols(legacy), { enabled: false, ...ui.symbolDefaults });
+  assert.deepEqual(ui.savedSymbols({ ...legacy, version: 2 }), legacy);
+  for (const glyph of ["", "!", "♫"]) {
+    const customized = { ...legacy, attention: glyph };
+    assert.deepEqual(ui.savedSymbols(customized), customized);
+  }
+});
+
+test("upgrades keep saved glyphs without adding icons until the user opts in", () => {
+  const old = { enabled: true, running: "动", attention: "", stuck: "!" };
+  assert.deepEqual(ui.savedSymbols(undefined), { enabled: false, ...ui.symbolDefaults });
+  for (const version of [undefined, 2]) {
+    assert.deepEqual(ui.savedSymbols({ ...old, version }), { ...old, enabled: false });
+  }
+  assert.deepEqual(ui.savedSymbols({ ...old, version: ui.symbolVersion }), old);
+  assert.equal(ui.savedSymbols({ version: ui.symbolVersion, enabled: false }).enabled, false);
+});
+
+test("duration clocks switch at 60 s, 60 min and 24 h, with a stable two-digit suffix", () => {
+  for (const [ms, expected] of [
+    [-1, "0s"], [0, "0s"], [999, "0s"], [1_000, "1s"], [59_999, "59s"],
+    [60_000, "1m00s"], [65_000, "1m05s"], [119_999, "1m59s"], [120_000, "2m00s"],
+    [3_599_999, "59m59s"], [3_600_000, "1h00m"], [3_959_999, "1h05m"],
+    [86_399_999, "23h59m"], [86_400_000, "1d00h"], [97_200_000, "1d03h"],
+    [186_359_999, "2d03h"], [1_036_800_000, "12d00h"]
+  ]) assert.equal(ui.durationLabel(ms), expected, String(ms));
+});
+
+test("phase tooltips retain precision beyond the two visible units", () => {
+  const detail = { precise: true };
+  assert.equal(ui.durationLabel(5_000, detail), "5s");
+  assert.equal(ui.durationLabel(65_000, detail), "1m05s");
+  assert.equal(ui.durationLabel(3_605_000, detail), "1h00m05s");
+  assert.equal(ui.durationLabel(97_625_000, detail), "1d03h07m05s");
+});
+
+test("countdowns keep the last positive second and roll over to the next unit", () => {
+  assert.equal(ui.durationLabel(1, true), "1s");
+  for (const [ms, expected] of [
+    [1, "1s"], [58_999, "59s"], [59_999, "1m00s"], [60_000, "1m00s"],
+    [60_001, "1m01s"], [3_599_999, "1h00m"], [3_600_000, "1h00m"]
+  ]) assert.equal(ui.durationLabel(ms, { countdown: true }), expected, String(ms));
+});
+
+test("reuse mode prefers an already-open target conversation over every MRU candidate", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const target = { id: 9, windowId: 2, url: web.conversationUrl(id, agent), status: "complete", active: false };
+  const recent = { id: 10, windowId: 1, url: web.conversationUrl("77", agent), status: "complete", active: true };
+  app.tabs.push(target, recent);
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(target.active, true);
+  assert.equal(recent.active, true, "the old window keeps its own active tab");
+  assert.equal(recent.url, web.conversationUrl("77", agent));
+  assert.equal(target.url, web.conversationUrl(id, agent));
+});
+
+test("reuse mode selects focused-window MRU, allows pinned tabs and skips audible tabs", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: { [recentKey]: { focusedWindowId: 1, global: [11, 10, 9], windows: { "1": [10, 9], "2": [11] } } }
+  });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const audible = { id: 10, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false, audible: true, lastAccessed: 90 };
+  const pinned = { id: 9, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false, pinned: true, lastAccessed: 80 };
+  const global = { id: 11, windowId: 2, url: web.conversationUrl("72", agent), status: "complete", active: true, lastAccessed: 100 };
+  app.tabs.push(audible, pinned, global);
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(pinned.url, web.conversationUrl(id, agent));
+  assert.equal(pinned.active, true);
+  assert.equal(pinned.pinned, true);
+  assert.equal(global.url, web.conversationUrl("72", agent));
+});
+
+test("reuse mode prefers the active DataAgent tab in the focused window", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: { [recentKey]: { focusedWindowId: 1, global: [9], windows: { "1": [9] } } }
+  });
+  await app.deliver(report(now, row()));
+  const active = app.tabs[0];
+  const other = { id: 9, windowId: 1, url: web.conversationUrl("81", agent), status: "complete", active: false };
+  app.tabs.push(other);
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(active.url, web.conversationUrl(id, agent));
+  assert.equal(other.url, web.conversationUrl("81", agent));
+});
+
+test("reuse mode falls back to global MRU when the focused window has no safe DataAgent tab", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1", jumpKey = "tp-web-jump-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: {
+      [recentKey]: { focusedWindowId: 1, global: [7, 9, 10], windows: { "1": [7, 9], "2": [10] } },
+      [jumpKey]: { "7": { cid: "80", token: "pending-visit" } }
+    }
+  });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const staleLocal = { id: 9, windowId: 1, url: web.conversationUrl("81", agent),
+    status: "complete", active: false, discarded: true };
+  const remote = { id: 10, windowId: 2, url: web.conversationUrl("82", agent),
+    status: "complete", active: true };
+  app.tabs.push(staleLocal, remote,
+    { id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true });
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(remote.url, web.conversationUrl(id, agent));
+  assert.equal(staleLocal.url, web.conversationUrl("81", agent));
+  assert.equal(app.session.data[jumpKey]["7"].token, "pending-visit");
+});
+
+test("reuse mode skips a tab with a pending jump guard and falls back to the next safe candidate", async () => {
+  const recentKey = "tp-web-recent-da-tabs-v1", jumpKey = "tp-web-jump-tabs-v1";
+  const app = worker({
+    local: { [ui.keys.openMode]: "reuse" },
+    session: {
+      [recentKey]: { focusedWindowId: 1, global: [9, 10], windows: { "1": [9, 10] } },
+      [jumpKey]: { "9": { cid: "70", token: "deferred", deferredRead: true } }
+    }
+  });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const guarded = { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false };
+  const safe = { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false, audible: false };
+  app.tabs.push(guarded, safe, { id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true });
+  const before = app.tabs.length;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(guarded.url, web.conversationUrl("70", agent));
+  assert.equal(safe.url, web.conversationUrl(id, agent));
+  assert.equal(app.session.data[jumpKey]["9"].token, "deferred");
+});
+
+test("reuse mode falls back to new tab when no safe DataAgent page exists; newtab remains default", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  app.tabs[0].discarded = true;
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, 2);
+  assert.equal(app.tabs[0].url, web.page);
+  assert.equal(app.tabs[1].url, web.conversationUrl(id, agent));
+  assert.equal(app.tabs[1].active, true);
+});
+
+test("recent DataAgent tab order persists in session storage and is rebuilt from lastAccessed after restart", async () => {
+  const app = worker();
+  const first = { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false };
+  const second = { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: true };
+  app.tabs.push(first, second);
+  await app.activate(9);
+  await app.activate(10);
+  await until(() => app.session.data["tp-web-recent-da-tabs-v1"]?.windows?.["1"]?.[0] === 10,
+    "recent DataAgent MRU persisted");
+  const recent = app.session.data["tp-web-recent-da-tabs-v1"];
+  assert.deepEqual(recent.windows["1"].slice(0, 2), [10, 9]);
+  const restored = worker({ local: { [ui.keys.openMode]: "reuse" }, session: app.session.data });
+  await restored.deliver(report(now, row()));
+  restored.tabs[0].active = false;
+  restored.tabs.push(
+    { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false },
+    { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false }
+  );
+  const result = await restored.send({ kind: "tp.open", id, revision: rules.revision(currentTask(restored)) });
+  assert.equal(result.ok, true);
+  assert.equal(restored.tabs.find(tab => tab.id === 10).url, web.conversationUrl(id, agent));
+
+  // A full browser restart clears storage.session. Chrome lastAccessed rebuilds MRU.
+  const rebuilt = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await rebuilt.deliver(report(now, row()));
+  rebuilt.tabs[0].active = false;
+  rebuilt.tabs.push(
+    { id: 9, windowId: 1, url: web.conversationUrl("70", agent), status: "complete", active: false, lastAccessed: now - 10_000 },
+    { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: false, lastAccessed: now - 1_000 },
+    { id: 12, windowId: 1, url: "https://example.com/", status: "complete", active: true }
+  );
+  const rebuiltResult = await rebuilt.send({ kind: "tp.open", id, revision: rules.revision(currentTask(rebuilt)) });
+  assert.equal(rebuiltResult.ok, true);
+  assert.equal(rebuilt.tabs.find(tab => tab.id === 10).url, web.conversationUrl(id, agent));
+  assert.equal(rebuilt.tabs.length, 4);
+});
+
+
+test("reuse mode waits for an already-opening target tab instead of creating a duplicate", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  app.tabs[0].active = false;
+  const target = { id: 9, windowId: 1, url: web.conversationUrl("70", agent), pendingUrl: web.conversationUrl(id, agent),
+    status: "loading", active: false };
+  const recent = { id: 10, windowId: 1, url: web.conversationUrl("71", agent), status: "complete", active: true };
+  app.tabs.push(target, recent);
+  const before = app.tabs.length;
+  const landing = setTimeout(() => {
+    target.url = target.pendingUrl;
+    delete target.pendingUrl;
+    target.status = "complete";
+    for (const listener of app.chrome.tabs.onUpdated.listeners)
+      listener(target.id, { status: "complete", url: target.url }, structuredClone(target));
+  }, 10);
+  const result = await app.send({ kind: "tp.open", id, revision: rules.revision(currentTask(app)) });
+  clearTimeout(landing);
+  assert.equal(result.ok, true);
+  assert.equal(app.tabs.length, before);
+  assert.equal(target.url, web.conversationUrl(id, agent));
+  assert.equal(target.active, true);
+  assert.equal(recent.url, web.conversationUrl("71", agent));
+});
+
+test("brush validates the displayed version, clears a verified reply once and never closes tabs", async () => {
+  const app = worker();
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const oldItem = { id, version: rules.displayVersion(currentTask(app)) };
+  await app.deliver(replyReport(now + 10000, now + 9000, "B"));
+  const item = { id, version: rules.displayVersion(currentTask(app)) };
+  const revision = exactRevision(app);
+  const before = structuredClone(app.tabs);
+  const clear = items => app.send({ kind: "tp.clear", items });
+  assert.equal((await clear([oldItem])).cleared, 0);
+  assert.equal(currentTask(app).pending, true);
+  assert.equal((await clear([item, item])).cleared, 1);
+  assert.equal(currentTask(app).readRevision, revision);
+  assert.equal(currentTask(app).pending, false);
+  assert.equal(app.notices.size, 0);
+  assert.equal((await clear([item])).cleared, 0);
+  assert.deepEqual(app.tabs, before);
+  await app.deliver(replyReport(now + 15000, now + 14000, "C"));
+  assert.equal(rules.isDismissed(currentTask(app)), false);
+  assert.equal(currentTask(app).pending, true);
+  assert.equal(app.notices.size, 1);
+});
+
+test("brush leaves running and unconfirmed read watermarks alone; access and list fences still apply", async () => {
+  for (const running of [true, false]) {
+    const app = worker();
+    await app.deliver(report(now, row()));
+    await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+    await app.deliver(report(now + 10000, row(now + 1000),
+      running ? { busy: true } : { busy: null, queueError: true }));
+    const before = structuredClone(currentTask(app));
+    const item = { id, version: rules.displayVersion(before) };
+    const clear = () => app.send({ kind: "tp.clear", items: [item] });
+    if (running) assert.equal((await app.send({ kind: "tp.dismiss", ...item })).ok, false);
+    currentTask(app).accessDeniedAt = now + 10000;
+    assert.equal((await clear()).cleared, 0);
+    delete currentTask(app).accessDeniedAt;
+    currentTask(app).listedAt--;
+    assert.equal((await clear()).cleared, 0);
+    currentTask(app).listedAt = before.listedAt;
+    assert.equal((await clear()).cleared, 1);
+    assert.equal(rules.isDismissed(currentTask(app)), true);
+    for (const key of ["acked", "readRevision", "pending", "readKeys"])
+      assert.deepEqual(currentTask(app)[key], before[key], key);
+    await app.deliver(replyReport(now + 15000, now + 14000, "B"));
+    assert.equal(rules.isDismissed(currentTask(app)), false);
+    assert.equal(currentTask(app).pending, true);
+  }
+});
+
+test("an existing target that cannot gain focus stays retryable without replacing another tab or creating a duplicate", async () => {
+  for (const mode of ["newtab", "reuse"]) {
+    const app = worker({ local: { [ui.keys.openMode]: mode } });
+    await app.deliver(report(now, row()));
+    await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+    app.tabs.push({ id: 9, windowId: 2, url: web.conversationUrl(id, agent), status: "complete", active: true });
+    const focus = app.chrome.windows.update;
+    app.chrome.windows.update = async win => win === 2 ? { id: 2, focused: false } : focus(win);
+    const open = () => app.send({ kind: "tp.open", id, revision: exactRevision(app), intent: "notice" });
+    assert.equal((await open()).ok, false);
+    assert.equal(app.tabs.length, 2);
+    assert.equal(app.tabs[0].url, web.page);
+    assert.equal(currentTask(app).pending, true);
+    assert.equal(app.notices.size, 1);
+    app.chrome.windows.update = focus;
+    assert.equal((await open()).ok, true);
+    assert.equal(app.tabs.length, 2);
+    assert.equal(currentTask(app).pending, false);
+  }
+});
+
+test("accepted reuse followed by a redirect is retryable without opening another tab", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const update = app.chrome.tabs.update;
+  app.chrome.tabs.update = (tabId, props) => update(tabId, props.url ? { ...props, url: web.page + "?redirected" } : props);
+  const result = await app.send({ kind: "tp.open", id, revision: exactRevision(app), intent: "notice" });
+  assert.equal(result.ok, false);
+  assert.equal(app.tabs.length, 1);
+  assert.equal(currentTask(app).pending, true);
+  assert.equal(app.notices.size, 1);
+});
+
+test("reuse of a stale notification keeps the newer reply unread through delayed landing after a focus failure", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const revision = exactRevision(app);
+  await app.deliver(replyReport(now + 10000, now + 9000, "B"));
+  const tab = app.tabs[0];
+  app.chrome.tabs.update = async (_, props) => {
+    tab.pendingUrl = props.url;
+    tab.status = "loading";
+    return structuredClone(tab);
+  };
+  app.chrome.windows.update = async () => ({ id: 1, focused: false });
+  assert.equal((await app.send({ kind: "tp.open", id, revision, intent: "notice" })).ok, false);
+  assert.equal(app.tabs.length, 1);
+  tab.url = tab.pendingUrl;
+  delete tab.pendingUrl;
+  tab.status = "complete";
+  await app.deliver(replyReport(now + 15000, now + 9000, "B"));
+  assert.equal(currentTask(app).pending, true);
+  assert.notEqual(currentTask(app).readRevision, exactRevision(app));
+});
+
+test("focusing an earlier deferred notice must not rebind it to the newer reply via onActivated", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  const { target, revision } = await landRedReplyForVisit(app);
+  await markVisitedAndSwitchAway(app, target);
+  await app.deliver(replyReport(now + 15000, now + 14000, "B"));
+  const update = app.chrome.tabs.update;
+  app.chrome.tabs.update = async (tabId, props) => {
+    const tab = await update(tabId, props);
+    if (props.active) await app.activate(tabId);
+    return tab;
+  };
+  const replay = await app.send({ kind: "tp.open", id, revision, intent: "notice" });
+  assert.equal(replay.ok, true);
+  await app.deliver(replyReport(now + 20000, now + 14000, "B"));
+  assert.equal(currentTask(app).pending, true);
+  assert.equal(app.session.data["tp-web-jump-tabs-v1"]["9"].revision, revision);
+  assert.ok([...app.notices.keys()].some(key => key.endsWith("message.B")));
+  await app.activate(7);
+  await app.activate(9);
+  await until(() => currentTask(app).pending === false, "genuine reactivation should read B");
+});
+
+test("a rejected reuse that never starts navigation still falls back to a guarded new tab", async () => {
+  const app = worker({ local: { [ui.keys.openMode]: "reuse" } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+  const update = app.chrome.tabs.update;
+  app.chrome.tabs.update = async (tabId, props) => props.url ? null : update(tabId, props);
+  assert.equal((await app.send({ kind: "tp.open", id, revision: exactRevision(app) })).ok, true);
+  assert.equal(app.tabs.length, 2);
+  assert.equal(app.tabs[0].url, web.page);
+  assert.equal(app.tabs[1].url, web.conversationUrl(id, agent));
+  assert.equal(currentTask(app).pending, false);
+});
+
+test("a 30-minute idle collector stays silent until shared activity wakes it", async () => {
+  const app = await lowLoadCollector({ rows: quietRows(3) });
+  try {
+    await app.advance(30 * 60_000);
+    const before = app.requests.length;
+    assert.equal(app.reports.at(-1).paused, true);
+    await app.advance(10 * 60_000, 60_000);
+    assert.equal(app.requests.length, before);
+    app.nudge("42");
+    await until(() => app.requests.slice(before).some(r => r.path.endsWith("/list")),
+      "shared activity should immediately fetch a fresh list");
+    // The nudge shares a fake timestamp with the last idle report. Advance
+    // the simulated clock through one normal reporting interval.
+    await app.advance(web.timing.report, web.timing.tick);
+    assert.equal(app.reports.at(-1).paused, false);
+  } finally { app.close(); }
+});
+
+test("rows, isolated toasts, the side panel and system notices share both open modes and exact read semantics", async () => {
+  for (const mode of ["newtab", "reuse"]) {
+    for (const entry of ["row", "toast", "side", "notification"]) {
+      const app = worker({ local: { [ui.keys.openMode]: mode, [ui.keys.enabled]: true } });
+      await app.deliver(report(now, row()));
+      await app.deliver(replyReport(now + 5000, now + 1000, "A"));
+      const revision = exactRevision(app), original = app.tabs[0];
+      const msg = { kind: "tp.open", id, revision, fromToast: entry === "toast", intent: entry === "toast" ? "notice" : "row" };
+      let sender = app.sender;
+      if (entry === "toast") {
+        app.chrome.permissions = { contains: async () => true };
+        const tab = { id: 9, windowId: 1, url: "https://example.com/work", status: "complete", active: true };
+        original.active = false;
+        app.tabs.push(tab);
+        const registration = await app.send({ kind: "tp.surface.register" },
+          { id: "unit", frameId: 0, tab, url: tab.url });
+        assert.equal(registration.ok, true);
+        sender = { id: "unit", frameId: 3, tab, url: "surface.html" };
+        assert.equal((await app.send({ ...msg, token: "expired" }, sender)).surfaceInvalid, true);
+        msg.token = registration.token;
+      } else if (entry === "side") {
+        sender = { id: "unit", frameId: 0, url: "sidepanel.html" };
+      }
+      const count = app.tabs.length;
+      if (entry === "notification") {
+        app.chrome.notifications.onClicked.listeners[0]("tp-reply:" + revision);
+        await until(() => currentTask(app).pending === false && app.notices.size === 0);
+      } else {
+        assert.equal((await app.send(msg, sender)).ok, true, entry + "/" + mode);
+      }
+      // Only the OS notification in this fixture starts on the sole reusable DA tab.
+      const reused = mode === "reuse" && entry !== "notification";
+      assert.equal(app.tabs.length, count + Number(!reused));
+      assert.equal(original.url, reused ? web.conversationUrl(id, agent) : web.page);
+      assert.equal(app.tabs.find(tab => tab.active).url, web.conversationUrl(id, agent));
+      assert.equal(currentTask(app).readRevision, revision);
+      assert.equal(app.notices.size, 0);
+    }
+  }
+});
+
+async function returnFixture(mode = "newtab") {
+  const app = worker({ local: { [ui.keys.openMode]: mode, [ui.keys.enabled]: true } });
+  await app.deliver(report(now, row()));
+  await app.deliver(replyReport(now + 5000, now + 1000, "return-A"));
+  const toast = { kind: "tp.open", intent: "notice", fromToast: true, id, revision: exactRevision(app) };
+  return { app, toast };
+}
+const returnPage = tab => ({ id: "unit", frameId: 0, tab: { ...tab }, url: tab.url });
+const peekReturn = (app, tab) => app.send({ kind: "tp.return.peek" }, returnPage(tab));
+const useReturn = (app, tab, ticket) => app.send({ kind: "tp.return.use", ticket }, returnPage(tab));
+
+test("web toast reserves its sender even in reuse mode, returns to the exact tab once and leaves the target open", async () => {
+  for (const mode of ["newtab", "reuse"]) {
+    const { app, toast } = await returnFixture(mode);
+    const source = app.tabs[0], start = source.url;
+    assert.equal((await app.send(toast)).ok, true);
+    const target = app.tabs.find(t => t.active);
+    assert.notEqual(target.id, source.id);
+    assert.equal(source.url, start);
+    assert.equal(currentTask(app).pending, false);
+    const ret = await peekReturn(app, target);
+    assert.ok(ret.ticket);
+    assert.equal(ret.until, now + 35000);
+    assert.equal(ret.sourceId, undefined);
+    assert.equal((await useReturn(app, source, ret.ticket)).ok, false);
+    assert.equal((await useReturn(app, target, "invalid")).ok, false);
+    app.setClock(now + 34999);
+    const hits = await Promise.all([useReturn(app, target, ret.ticket), useReturn(app, target, ret.ticket)]);
+    assert.equal(hits.filter(r=>r.ok).length, 1);
+    assert.equal(app.tabs.length, 2);
+    assert.ok(source.active && !target.active);
+    assert.equal((await peekReturn(app, target)).ticket, undefined);
+  }
+});
+
+test("ordinary webpage toast can return across windows after a worker restart without storing the work URL", async () => {
+  const { app, toast } = await returnFixture();
+  const work = { id: 21, windowId: 2, url: "https://example.com/work?draft=private", status: "complete", active: true };
+  app.tabs.push(work);
+  app.setFocusedWindow(2);
+  app.tabs[0].url = web.conversationUrl(id, agent);
+  app.chrome.permissions = { contains: async () => true };
+  const registration = await app.send({ kind: "tp.surface.register" }, returnPage(work));
+  const sender = { id: "unit", frameId: 3, tab: work, url: "surface.html" };
+  assert.equal((await app.send({ ...toast, token: registration.token }, sender)).ok, true);
+  const ret = await peekReturn(app, app.tabs[0]);
+  assert.ok(ret.ticket);
+  assert.ok(!JSON.stringify(app.session.data).includes("draft=private"));
+  const resumed = worker({ local: app.local.data, session: app.session.data });
+  resumed.tabs.splice(0, resumed.tabs.length, ...app.tabs);
+  resumed.setClock(now + 25000);
+  assert.equal((await peekReturn(resumed, resumed.tabs[0])).until, ret.until);
+  assert.equal((await useReturn(resumed, resumed.tabs[0], ret.ticket)).ok, true);
+  assert.equal((await resumed.chrome.windows.getLastFocused()).id, 2);
+  assert.equal(work.url, "https://example.com/work?draft=private");
+});
+
+test("return is bound to landing, source, expiry and current foreground; no row or failed-jump ticket", async () => {
+  for (const reason of ["timeout", "removed", "moved", "other", "background", "row", "failed", "same"]) {
+    const { app, toast } = await returnFixture();
+    if (reason === "row") Object.assign(toast, { fromToast: false, intent: "row" });
+    if (reason === "failed") app.chrome.windows.update = async () => ({ focused: false });
+    if (reason === "same") app.tabs[0].url = web.conversationUrl(id, agent);
+    const result = await app.send(toast);
+    assert.equal(result.ok, reason !== "failed");
+    const target = app.tabs.find(t => t.active);
+    const ret = await peekReturn(app, target);
+    if (["row", "failed", "same"].includes(reason)) {
+      assert.equal(ret.ticket, undefined, reason);
+      continue;
+    }
+    assert.ok(ret.ticket, reason);
+    if (reason === "timeout") app.setClock(ret.until);
+    if (reason === "removed") app.tabs.splice(0,1);
+    if (reason === "moved") {
+      app.tabs[0].url = web.conversationUrl("999", agent);
+      for (const listener of app.chrome.tabs.onUpdated.listeners) listener(7, { url: app.tabs[0].url });
+    }
+    if (reason === "other") target.url = web.conversationUrl("888", agent);
+    if (reason === "background") target.active = false;
+    assert.equal((await useReturn(app, target, ret.ticket)).ok, false, reason);
+    assert.equal(app.tabs.some(t => t.id === 7 && t.active), false);
+  }
+});
+
+test("snoozing a reply preserves unread and schedules a single local reminder at five minutes", async () => {
+  const { app, toast } = await returnFixture();
+  const timers = [];
+  app.chrome.alarms.create = async (name, options) => timers.push({name, ...options});
+  const msg = {kind:"tp.snooze", id, revision:toast.revision};
+  const due = now + 305000;
+  assert.equal((await app.send(msg)).ok, true);
+  assert.ok(currentTask(app).pending);
+  assert.equal(currentTask(app).closedToastRevision, toast.revision);
+  assert.equal(app.notices.size, 0);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].when, due);
+  assert.equal((await app.send(msg)).ok, false);
+  const restored = worker({local:app.local.data, session:app.session.data});
+  await restored.deliver(replyReport(due - 1, now + 1000, "return-A"));
+  assert.equal(restored.notices.size,0);
+  restored.setClock(due);
+  for (const f of restored.chrome.alarms.onAlarm.listeners) f({name: timers[0].name});
+  await until(()=>restored.notices.size===1);
+  const event = Object.values(restored.local.data[web.keys.state].taskAlerts)[0];
+  assert.equal(event.kind,"snooze");
+  assert.equal(event.revision,toast.revision);
+  await restored.deliver(replyReport(due+4000,now+1000,"return-A"));
+  assert.equal(restored.notices.size,1);
+  assert.equal(Object.keys(restored.local.data[web.keys.state].taskAlerts).length,1);
+  assert.ok(currentTask(restored).pending);
+  assert.equal((await restored.send(toast)).ok,true);
+  assert.equal(restored.notices.size,0);
+});
+
+test("a snoozed reminder cannot resurface after read, dismissal, next reply, new work or loss of access", async () => {
+  for(const reason of ["read","dismiss","newer","busy","denied"]) {
+    const {app,toast}=await returnFixture();
+    const msg={kind:"tp.snooze",id,revision:toast.revision};
+    assert.equal((await app.send({...msg,revision:toast.revision+"-other"})).ok,false);
+    assert.equal((await app.send(msg)).ok,true);
+    const due=now+305000;
+    if(reason==="read") await app.send({kind:"tp.check",id,revision:toast.revision,checked:true});
+    if(reason==="dismiss") await app.send({kind:"tp.dismiss",id,version:rules.displayVersion(currentTask(app))});
+    if(reason==="newer") await app.deliver(replyReport(due, due-2000, "B"));
+    else if(reason==="busy") await app.deliver(report(due,row(due-2000),{busy:true}));
+    else if(reason==="denied") await app.deliver({at:due,error:"HTTP 403"});
+    else await app.deliver(replyReport(due, now+1000,"return-A"));
+    assert.ok(![...app.notices.keys()].some(k=>k.startsWith("tp-local:snooze")),reason);
+    if(reason==="newer") {
+      assert.ok(app.notices.has("tp-reply:"+exactRevision(app)));
+      assert.equal((await app.send(msg)).ok,false);
+    }
+  }
 });

@@ -6,7 +6,7 @@
   globalThis.taskPulseSurfaceHost = { alive };
   document.getElementById("taskpulse-global-host")?.remove();
   const extOrigin = chrome.runtime.getURL("").replace(/\/$/, "");
-  let enabled = false, position, mountGeneration = 0, registration = null, mountPromise = null;
+  let enabled = false, overlayHidden = false, position, mountGeneration = 0, registration = null, mountPromise = null;
   let host = null, shadow = null, panel = null, toast = null;
   let panelSize = { expanded: false, panelHeight: 0 }, pendingOpen = false, pendingToast = false;
   let dragStart = null, moveFrame = 0, dragShield = null;
@@ -17,8 +17,11 @@
   const dimensions = () => ui.viewportSize(window);
   const healthy = () => visible() && panelReady && host?.isConnected && panel?.isConnected &&
     panel.style.visibility === "visible" && panel.getClientRects().length > 0;
-  const visible = () => !document.hidden && enabled && alive() &&
+  const visible = () => !document.hidden && enabled && !overlayHidden && alive() &&
     !globalThis.TaskPulseWeb?.conversationPage(location.href);
+  // Apply the filter on the page side of the frame boundary (see capsule.css).
+  const glassFilter = () => matchMedia("(prefers-reduced-transparency: reduce)").matches
+    ? "none" : "blur(22px) saturate(135%) brightness(.8)";
   function createFrame(mode) {
     const frame = document.createElement("iframe");
     frame.title = mode === "panel" ? "TaskPulse" : "TaskPulse 提醒";
@@ -46,6 +49,7 @@
     panelSize = { expanded: expanded === true, panelHeight: Math.max(0, Math.min(dimensions().height, Math.ceil(Number(panelHeight) || 0))) };
     reposition();
     if (panel) {
+      panel.style.backdropFilter = panelSize.expanded ? glassFilter() : "none";
       panel.style.visibility = "visible";
       panelReady = true;
       if (watchdog !== null) clearTimeout(watchdog);
@@ -59,7 +63,7 @@
     if (!toast) {
       toast = createFrame("toast");
       Object.assign(toast.style, { top: "14px", right: "14px", width: Math.max(1, Math.min(288, dimensions().width - 28)) + "px",
-        height: "1px", visibility: "hidden" });
+        height: "1px", borderRadius: "12px", backdropFilter: glassFilter(), visibility: "hidden" });
     } else signalFrame(toast, { type: "tp-host-refresh" });
   }
   function finishDrag(notify = true) {
@@ -251,9 +255,12 @@
   }
   window.addEventListener("resize", viewportChanged, { passive: true });
   function onPrefs(changes, area) {
-    if (area !== "local" || !changes[ui.keys.enabled] && !changes[ui.keys.position]) return;
+    if (area !== "local" || !changes[ui.keys.enabled] && !changes[ui.keys.position] && !changes[ui.keys.hidden]) return;
     prefVersion++;
-    if (changes[ui.keys.enabled]) { enabled = changes[ui.keys.enabled].newValue === true; show(); }
+    if (changes[ui.keys.enabled]) enabled = changes[ui.keys.enabled].newValue === true;
+    if (changes[ui.keys.hidden]) overlayHidden = changes[ui.keys.hidden].newValue === true;
+    // Remove the iframe as well as its contents so the page keeps its hit area.
+    if (changes[ui.keys.enabled] || changes[ui.keys.hidden]) show();
     if (changes[ui.keys.position] && !dragStart) { position = changes[ui.keys.position].newValue; reposition(); sendGeometry(); }
   }
   function followVisibility() {
@@ -271,10 +278,11 @@
     if (!listening) { chrome.storage.onChanged.addListener(onPrefs); listening = true; }
     if (!mountPromise && retryTimer === null && watchdog === null && !healthy()) retryCount = 0;
     const version = prefVersion;
-    void chrome.storage.local.get([ui.keys.enabled, ui.keys.position]).then(saved => {
+    void chrome.storage.local.get([ui.keys.enabled, ui.keys.position, ui.keys.hidden]).then(saved => {
       if (generation !== prefGeneration || document.hidden) return;
       if (version !== prefVersion) { followVisibility(); return; }
       enabled = saved[ui.keys.enabled] === true;
+      overlayHidden = saved[ui.keys.hidden] === true;
       if (!dragStart) position = saved[ui.keys.position];
       show();
       reposition(); sendGeometry();
@@ -286,6 +294,7 @@
     if (sender.id !== chrome.runtime.id) return false;
     if (msg?.kind === "tp.route") { followVisibility(); reply({ ok: true }); return false; }
     if (msg?.kind === "tp.surface-probe") {
+      if (overlayHidden) { reply({ ok: false, installed: true, hidden: true }); return false; }
       const ready = Boolean(healthy());
       if (!ready) repair();
       reply({ ok: ready, installed: true, ...(ready ? { token: registration.token } : {}) });
@@ -295,6 +304,16 @@
       repair(msg.token);
       reply({ ok: true });
       return false;
+    }
+    if (msg?.kind === "tp.surface-open" && overlayHidden && enabled && !document.hidden) {
+      // Only a toolbar request may restore the overlay. Let onPrefs remount
+      // it and deliver the open intent once the authenticated frame is ready.
+      pendingOpen = true;
+      void chrome.storage.local.set({ [ui.keys.hidden]: false }).then(() => reply({ ok: true }), () => {
+        pendingOpen = false;
+        reply({ ok: false });
+      });
+      return true;
     }
     if (!visible()) return false;
     if (msg?.kind === "tp.surface-open" || msg?.kind === "tp.surface-notice") {

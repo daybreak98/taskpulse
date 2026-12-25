@@ -143,9 +143,24 @@
     return [kind, task.id, task.agentId, stamp].join("/");
   }
 
+  function hasSnooze(task) {
+    return Boolean(task?.snooze && task.pending && !task.runAt && !task.awaitingReply &&
+      !task.failed && task.snooze.revision === revision(task) && !isDismissed(task));
+  }
+
+  function snoozeReady(state, task, now) {
+    // An unchanged, previously verified reply may no longer be in the hot queue.
+    // Require a recent, accessible list and revalidation after every login boundary.
+    return hasSnooze(task) && canAcknowledge(task) && !state.error &&
+      now - state.listAt <= timing.sourceStale && task.replyVerifiedAt >= evidenceFloor(state, task) &&
+      task.replyVerifiedRevision === task.snooze.revision;
+  }
+
   function localAlertValid(state, event) {
     const task = state.tasks[event?.id];
     if (!task || task.agentId !== event.agentId || isDismissed(task)) return false;
+    if (event.kind === "snooze") return hasSnooze(task) && task.snooze.until === event.stamp &&
+      event.revision === task.snooze.revision;
     if (event.kind === "deadline") return task.deadlineAt === event.stamp && !deadlineSatisfied(task);
     return event.kind === "stuck" && task.status === "stuck" && !task.failed &&
       task.runAt === event.stamp;
@@ -154,6 +169,7 @@
   function localAlertAccessible(state, event) {
     const task = state.tasks[event?.id];
     return localAlertValid(state, event) && taskAccessible(state, task) &&
+      (event.kind !== "snooze" || snoozeReady(state, task, Date.now())) &&
       !state.sourceUnavailable && task.listedAt === state.listAt && !task.listUncertain;
   }
 
@@ -162,6 +178,10 @@
     for (const task of Object.values(state.tasks)) {
       if (!taskAccessible(state, task) || state.sourceUnavailable ||
           task.listedAt !== state.listAt || task.listUncertain || isDismissed(task)) continue;
+      if (task.snooze?.until <= now && now - task.snooze.until < NOTICE_HISTORY && snoozeReady(state, task, now) &&
+          !state.taskAlerts?.[alertIdentity(task, "snooze", task.snooze.until)]) {
+        events.push({ kind: "snooze", stamp: task.snooze.until, title: "稍后提醒 · 回复待处理", task });
+      }
       if (task.deadlineAt && task.deadlineAt <= now && !deadlineSatisfied(task) &&
           (!task.deadlineNotifiedAt || now - task.deadlineNotifiedAt >= 30 * 60_000)) {
         events.push({ kind: "deadline", stamp: task.deadlineAt, title: "任务设定时间已到", task });
@@ -426,6 +446,8 @@
     if (!at || at > now + 5_000 || at <= previous.at) return { state: previous, replies: [] };
 
     const state = { ...previous, at, tasks: { ...previous.tasks } };
+    // 采集被用户离开暂停：保留状态与计时，不把旧数据当成"取数失败"
+    state.pausedAt = report.paused ? (previous.pausedAt || at) : 0;
     const listAt = time(report.listAt);
     const reportError = text(report.error, 150);
     if (!listAt || listAt > at || listAt < previous.listAt || !Array.isArray(report.conversations)) {
@@ -536,6 +558,7 @@
           replies.push(task);
         }
       }
+      if (task.snooze && !hasSnooze(task)) delete task.snooze;
       state.tasks[cid] = task;
     }
 
@@ -546,16 +569,18 @@
   }
 
   function view(state, now, include = () => true) {
-    const offline = !state.at || now - state.at > timing.sourceStale;
+    // 用户离开导致采集暂停：数据没变、也没出错，不应显示成过期/失败
+    const paused = Boolean(state.pausedAt);
+    const offline = !paused && (!state.at || now - state.at > timing.sourceStale);
     const error = state.error || "";
-    const stale = offline || !!error || !!state.sourceUnavailable || !!state.authBlocked ||
-      !state.listAt || now - state.listAt > timing.sourceStale;
+    const stale = !paused && (offline || !!error || !!state.sourceUnavailable || !!state.authBlocked ||
+      !state.listAt || now - state.listAt > timing.sourceStale);
     const counts = { running: 0, attention: 0, stuck: 0 };
     const tasks = [];
     for (const task of Object.values(state.tasks)) {
       if (task.listedAt !== state.listAt || !taskAccessible(state, task) ||
           !preferenceVisible(task, now) || isDismissed(task) || !include(task)) continue;
-      const uncertain = !taskFresh(state, task, now) || task.messageUncertain;
+      const uncertain = task.messageUncertain || (!paused && !taskFresh(state, task, now));
       // Keep DS's confirmed-unread presentation, but use confirmation
       // evidence rather than server creation time after a recovery fence.
       // Legacy snapshots use the previous conservative fallback until the
@@ -582,6 +607,6 @@
     return { counts, tasks, stale, offline, error };
   }
 
-  globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, configurable, trackedPreference, armedImportant,
+  globalThis.TaskPulseState = { blank, absorb, view, revision, displayVersion, isDismissed, recentActivity, recentNoticeActivity, preferenceVisible, canDismiss, dismiss, acknowledge, mayDismissNotice, authError, taskAccessible, taskFresh, isNewReply, canAcknowledge, verifiedReply, queueBusy, watchRows, reportRows, configurable, trackedPreference, armedImportant,
     importantNotices, toastClosed, closeModes, closeEligible, localAlertCandidates, localAlertValid, localAlertAccessible, stuckMs: STUCK };
 })();
